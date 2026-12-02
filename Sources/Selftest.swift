@@ -62,6 +62,8 @@ func selftest() {
     check(typing(1)?.from == "ana2" && typing(1)?.room == "math" && typing(2) == nil && typing(3) == nil, "typing reaches the rest of the room only")
     s.handle(4, Msg(t: "typing", room: "public"))
     check(typing(1)?.from == "ana2" && !s.history.contains { $0.t == "typing" }, "invisible people don't show typing in public; typing isn't kept")
+    check(typingShown(in: "public", online: 5) && !typingShown(in: "public", online: 6) && typingShown(in: "math", online: 30),
+          "typing shows in public up to 5 people online, in private rooms always")
 
     inbox = [:]
     s.handle(3, Msg(t: "ping", text: "ana"))
@@ -141,7 +143,7 @@ func selftest() {
     check(Set(helpGroups.flatMap(\.names)) == Set(commands.map(\.name)) && helpGroups.flatMap(\.names).count == commands.count
           && commands.allSatisfy { commandDetails[$0.name] != nil } && commandDetails.count == commands.count, "the help page explains every command once")
     check(listMenu("/help") == nil && suggest("/help ", Ctx()).count == commands.count
-          && suggest("/help me", Ctx()).map { "\($0.label)|\($0.replace)|\($0.run)" } == ["/messages [on|off]|/help messages|true"], "/help lists commands; picking one explains it")
+          && suggest("/help mes", Ctx()).map { "\($0.label)|\($0.replace)|\($0.run)" } == ["/messages [on|off]|/help messages|true"], "/help lists commands; picking one explains it")
     check(usage(commands[0]) == "/online [username]", "parameters in square brackets")
     check(hint("/inv").first?.replace == "/invite ", "command completes with room for its argument")
     check(hint("/invite a", ["ana", "bob"]).map(\.replace) == ["/invite ana"], "/invite suggests people")
@@ -462,6 +464,132 @@ func selftest() {
     var pins: [String: String] = [:]
     check(pinned(&pins, "bo", publicKey(B)) && pinned(&pins, "bo", publicKey(B)), "first key is remembered")
     check(!pinned(&pins, "bo", publicKey(C)) && pins["bo"] == publicKey(B), "a different key is flagged, not swapped in")
+    let kept = ["ana#0412": publicKey(A), "ann#0412": publicKey(A), "bo#7731": publicKey(B)]
+    check(formerNames(of: "cat#0412", key: publicKey(A), pins: kept, online: ["cat#0412"]) == ["ana#0412", "ann#0412"],
+          "a new name with a known key: every earlier name, however many renames were missed")
+    check(formerNames(of: "cat#0412", key: publicKey(A), pins: kept, online: ["cat#0412", "ana#0412"]) == ["ann#0412"],
+          "a name still online isn't an earlier one")
+    check(formerNames(of: "bo#7731", key: publicKey(A), pins: kept, online: []).isEmpty && formerNames(of: "eve#1", key: publicKey(C), pins: kept, online: []).isEmpty,
+          "a name kept with another key, or a new key: nothing moves")
+    let answer = ownerProof("c0de", name: "cat#0412", me: B, them: publicKey(A))  // bo checks the Mac now called cat#0412
+    check(answer != nil && ownerProof("c0de", name: "cat#0412", me: A, them: publicKey(B)) == answer, "the key's owner can answer")
+    check(ownerProof("c0de", name: "cat#0412", me: C, them: publicKey(B)) != answer, "someone sending another's key can't")
+    check(ownerProof("c0de", name: "ana#0412", me: A, them: publicKey(B)) != answer && ownerProof("other", name: "cat#0412", me: A, them: publicKey(B)) != answer,
+          "an answer for another name or another question doesn't count")
+    // Host proof: A hosts; B dials with one-time key b; M sits in the middle with one-time key m (and its own identity C)
+    let hb = Identity(), hEph = Identity(), hm = Identity(), hpb = hb.publicKey.rawRepresentation
+    let byHost = hostProof(A, publicKey(hb), line: hpb + hEph.publicKey.rawRepresentation)
+    check(byHost != nil && hostProof(hb, publicKey(A), line: hpb + hEph.publicKey.rawRepresentation) == byHost, "the dialler checks the host's proof")
+    check(hostProof(hb, publicKey(A), line: hpb + hm.publicKey.rawRepresentation) != byHost
+          && hostProof(C, publicKey(hb), line: hpb + hm.publicKey.rawRepresentation) != hostProof(hb, publicKey(A), line: hpb + hm.publicKey.rawRepresentation),
+          "a Mac in the middle can't pass the host's proof on, or make one for the host's key")
+    let ow = Server(retention: 60)
+    var owIn: [Int: [Msg]] = [:]
+    for id in 1...3 { ow.add(id, send: { owIn[id, default: []].append($0) }, close: {}) }
+    ow.handle(1, Msg(t: "hello", from: "bo", key: publicKey(B)))
+    ow.handle(2, Msg(t: "hello", from: "cat", key: publicKey(A)))
+    ow.handle(3, Msg(t: "hello", from: "eve", hidden: true, key: publicKey(C)))
+    ow.handle(1, Msg(t: "prove", text: "cat", key: publicKey(B), proof: "c0de"))
+    ow.handle(2, Msg(t: "proof", text: "bo", proof: "answer"))
+    ow.handle(1, Msg(t: "prove", text: "eve", key: publicKey(B), proof: "c0de"))
+    let ask = owIn[2]?.last { $0.t == "prove" }, ans = owIn[1]?.last { $0.t == "proof" }
+    check(ask?.from == "bo" && ask?.key == publicKey(B) && ask?.proof == "c0de" && ans?.from == "cat" && ans?.proof == "answer", "the owner check goes to one person and back")
+    check(owIn[3]?.contains { $0.t == "prove" } == false, "no asking invisible people outside a private room")
+    let tw = Server(retention: 60)
+    var twIn: [Int: [Msg]] = [:], twClosed: Set<Int> = []
+    for id in 1...4 { tw.add(id, send: { twIn[id, default: []].append($0) }, close: { twClosed.insert(id) }) }
+    func back(_ id: Int, as who: Identity) {  // the same Mac on a new connection, answering the host's question as `who`
+        tw.handle(id, Msg(t: "hello", from: "ana", key: publicKey(A), tag: "0412"))
+        if let q = twIn[id]?.last(where: { $0.t == "prove" }), let me = twIn[id]?.last(where: { $0.t == "you" })?.from {
+            tw.handle(id, Msg(t: "proof", text: "?", proof: ownerProof(q.proof!, name: me, me: who, them: q.key!)))
+        }
+    }
+    tw.handle(1, Msg(t: "hello", from: "ana", key: publicKey(A), tag: "0412"))
+    tw.handle(1, Msg(t: "create", room: "club"))
+    back(3, as: C)
+    let spoofed: Bool = tw.clients[3]?.name == "ana2#0412" && tw.clients[1] != nil
+    check(spoofed && twClosed.isEmpty, "someone sending another's key can't take their place")
+    back(2, as: A)
+    let swapped: Bool = tw.clients[1] == nil && tw.clients[3] == nil && tw.clients[2]?.name == "ana#0412"
+    check(swapped && twClosed == [1, 3], "back on a new connection: the old one and anyone using its key go, the name comes back")
+    let restored: [Msg] = (twIn[2] ?? []).filter { $0.t == "joined" && $0.text == "restored" }
+    let keptRooms: Bool = tw.clients[2]?.rooms.contains("club") == true && tw.owners["club"] == 2
+    check(keptRooms && restored.map { $0.room ?? "" } == ["club"], "and keeps its rooms")
+    back(4, as: A)
+    let stayed: Bool = tw.clients[2] != nil && tw.clients[4]?.name == "ana2#0412"
+    check(stayed, "once a minute: two Macs sharing a key don't take turns")
+
+    check(quotedWords("\"Lunch today?\" pizza “fish tacos”") == ["Lunch today?", "pizza", "fish tacos"], "quotes keep words together")
+    let pa = pollArgs("Lunch 10m \"Where to eat?\" pizza \"fish tacos\"")
+    let paName: Bool = pa?.name == "lunch" && pa?.seconds == 600
+    check(paName && pa?.question == "Where to eat?" && pa?.options == ["pizza", "fish tacos"], "a poll: name, how long, question, options")
+    let pb = pollArgs("lunch \"Where?\" pizza tacos"), pc = pollArgs("lunch 90s q a b")
+    check(pb?.seconds == 300 && pb?.question == "Where?" && pc?.seconds == 90, "5 minutes unless it says")
+    let tooShort: Bool = pollArgs("lunch 5s q a b") == nil && pollArgs("lunch 25h q a b") == nil
+    check(tooShort && pollArgs("lunch 10m q a") == nil && pollArgs("q a b") == nil, "10 s to 24 h, and 2 options at least")
+    let sentPoll = parsePoll("lunch\n600\nWhere?\npizza\ntacos", from: "ana", room: "club", ts: 1000)
+    let sentPollOK: Bool = sentPoll?.name == "lunch" && sentPoll?.options == ["pizza", "tacos"] && sentPoll?.ends == 1600
+    check(sentPollOK && sentPoll?.open(at: 1599) == true && sentPoll?.open(at: 1600) == false && parsePoll("x\n1\nq\na", from: "", room: "", ts: 0) == nil,
+          "a poll as sent, and when it closes")
+    check(sentPoll.map { pollCounts($0, ["a": 2, "b": 2, "c": 1, "d": 7]) } == [1, 2], "votes counted per option; a bad one isn't")
+    check(timeLeft(245) == "4:05" && timeLeft(0.2) == "0:01" && timeLeft(4800) == "1h 20m", "time left")
+    check(reactionLine(["a": "👍", "b": "❤️", "c": "👍"]) == "👍 2  ❤️ 1" && reactionLine([:]).isEmpty, "reactions, most first")
+    let quoted: String = quoteLine("ana", "> bo: hi\nlunch at noon?")
+    check(quoted == "> ana: lunch at noon?" && quoteLine("ana", String(repeating: "x", count: 80)).count == 57, "a reply quotes the start of what it answers")
+    let emojiOK: Bool = isEmoji("👍") && isEmoji("❤️")
+    check(emojiOK && !isEmoji("1") && !isEmoji("ok"), "/react takes one emoji")
+    let tNow = Date(), blip: [String: Date] = ["cy": tNow.addingTimeInterval(-30)]
+    check(cameOnline(["ana", "bo", "cy"], was: ["me", "bo"], now: ["me", "ana", "bo", "cy"], left: blip, at: tNow) == ["ana"],
+          "friends coming online, not one back from a blip")
+    check(cameOnline(["ana"], was: [], now: ["ana"], left: [:], at: tNow).isEmpty, "nothing on the first list after connecting")
+    let asVote = sealedRoom("club", kind: "vote", re: "1 ana"), asReact = sealedRoom("club", kind: "react", re: "1 ana")
+    check(sealedRoom("club", kind: nil, re: nil) == "club" && asVote != asReact, "a vote can't pass as a reaction")
+
+    let sx = Server(retention: 600)
+    var sxIn: [Int: [Msg]] = [:]
+    for id in 1...3 { sx.add(id, send: { sxIn[id, default: []].append($0) }, close: {}) }
+    sx.handle(1, Msg(t: "hello", from: "ana", key: publicKey(A)))
+    sx.handle(2, Msg(t: "hello", from: "bo", key: publicKey(B)))
+    sx.handle(3, Msg(t: "hello", from: "cy", hidden: true))
+    check(sxIn[1]?.first { $0.t == "you" }?.text == appVersion, "the host says which Psst it runs, so polls and the rest can tell an older one")
+    sx.handle(1, Msg(t: "say", room: "public", text: "👍", kind: "react", re: "12.5 bo"))
+    sx.handle(1, Msg(t: "say", room: "public", text: "lunch", kind: "close", re: "12.5 ana"))
+    sx.handle(1, Msg(t: "say", room: "public", text: "hi", kind: "shout", re: "x"))
+    let said: [Msg] = (sxIn[2] ?? []).filter { $0.t == "say" }
+    let reactOK: Bool = said.first?.kind == "react" && said.first?.re == "12.5 bo"
+    let closeOK: Bool = said.count == 3 && said[1].kind == "close" && said[1].re == "12.5 ana"
+    check(reactOK && closeOK && said.last?.kind == nil && said.last?.re == nil, "a reaction or closing says what it's for; an unknown kind is a plain message")
+    sx.handle(1, Msg(t: "say", room: "public", text: "hi!", kind: "edit", re: "12.5 ana"))
+    sx.handle(1, Msg(t: "say", room: "public", text: "mine now", kind: "edit", re: "12.5 bo"))
+    let edits: [Msg] = (sxIn[2] ?? []).filter { $0.kind == "edit" }
+    check(edits.count == 1 && edits[0].re == "12.5 ana" && edits[0].text == "hi!", "an edit names the sender's own message; one of someone else's goes nowhere")
+    let hiTs: Double = said.last?.ts ?? 0
+    sx.handle(2, Msg(t: "unsay", room: "public", ts: hiTs))
+    check(sx.history.contains { $0.ts == hiTs }, "no one takes back someone else's message")
+    sx.handle(1, Msg(t: "unsay", room: "public", ts: hiTs))
+    let undone: Msg? = sxIn[2]?.last
+    check(!sx.history.contains { $0.ts == hiTs } && undone?.t == "unsay" && undone?.from == "ana", "/undo takes it off every screen")
+    sx.handle(1, Msg(t: "roll", room: "public", text: "20"))
+    sx.handle(1, Msg(t: "roll", room: "public", text: "flip"))
+    let rolls: [String] = (sxIn[2] ?? []).compactMap(\.text).filter { $0.hasPrefix("🎲") || $0.hasPrefix("🪙") }
+    check(rolls.count == 2 && rolls[0].hasPrefix("🎲 ana rolled ") && rolls[0].hasSuffix("(1 to 20)") && rolls[1].hasPrefix("🪙 ana flipped "), "the host rolls and flips")
+    let dmOut = seal("psst", room: "@dm", from: "ana", to: ["bo": publicKey(B), "ana": publicKey(A)], with: A)!
+    sx.handle(1, Msg(t: "dm", text: "bo", ct: dmOut.ct, wraps: dmOut.wraps))
+    let dmIn: Msg? = sxIn[2]?.last { $0.t == "dm" }, dmEcho: Msg? = sxIn[1]?.last { $0.t == "dm" }
+    let dmRouted: Bool = dmIn?.from == "ana" && dmIn?.text == "bo" && dmEcho?.ct == dmOut.ct
+    check(dmRouted && sxIn[3]?.contains { $0.t == "dm" } == false, "a direct message goes to them, and back to me")
+    let dmText = open(ct: dmIn?.ct ?? "", wrap: dmIn?.wraps?["bo"] ?? "", room: "@dm", from: "ana", senderKey: publicKey(A), with: B)
+    check(dmText == "psst", "and only they can read it")
+    sx.handle(1, Msg(t: "dm", text: "cy", ct: dmOut.ct, wraps: dmOut.wraps))
+    check(sxIn[3]?.contains { $0.t == "dm" } == false && sxIn[1]?.last?.text == "no one online named cy", "not to invisible people")
+    let pl = dmParse(dmPayload("hi\nthere", ttl: 86400, at: 5))
+    check(pl?.ttl == 86400 && pl?.at == 5 && pl?.text == "hi\nthere", "a DM carries its timer, sealed in")
+    check(dmParse("hi") == nil && dmParse("1e300 5\nhi") == nil && dmParse(dmPayload("", ttl: 0, at: 1))?.text == "",
+          "a broken or absurd timer is dropped; no text: just the timer")
+    check(timerText(0) == "never disappear" && timerText(604800) == "disappear after 1 week", "timer wording")
+    let saved = [SavedDM(m: Msg(t: "dm"), me: "bo", key: "", until: 100), SavedDM(m: Msg(t: "dm"), me: "bo", key: "", until: 0),
+                 SavedDM(m: Msg(t: "dm"), me: "bo", key: "", until: 300)]
+    check(liveDMs(saved, at: 200).map(\.until) == [0, 300], "saved DMs go once their timer runs out; Never keeps them")
     check(fingerprint(publicKey(A)).count == 19 && fingerprint(publicKey(A)) != fingerprint(publicKey(B)), "fingerprints")
 
     let k = Server(retention: 60)
@@ -488,6 +616,13 @@ func selftest() {
     check(md.string == "b i c s plain", "markdown drops markers: \(md.string)")
     check(font(0)?.fontDescriptor.symbolicTraits.contains(.bold) == true, "markdown bold")
     check(font(2)?.fontDescriptor.symbolicTraits.contains(.italic) == true, "markdown italic")
+    let sized = NSTextField(labelWithAttributedString: styled("hi")), pic = NSImageView(), shownRow = NSStackView(views: [sized, pic])
+    sized.preferredMaxLayoutWidth = 300
+    pic.widthAnchor.constraint(equalToConstant: 22).isActive = true
+    rescale(shownRow, by: 1.5)
+    let sizedFont = sized.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+    check(sizedFont?.pointSize == 12 * uiScale * 1.5 && sized.preferredMaxLayoutWidth == 450 && pic.constraints.first?.constant == 33,
+          "a new size reaches messages already shown: text, wrap width, picture")
     check(font(4)?.isFixedPitch == true, "markdown code")
     check(md.attribute(.strikethroughStyle, at: 6, effectiveRange: nil) != nil, "markdown strikethrough")
     check(font(8)?.fontDescriptor.symbolicTraits.contains(.bold) == false, "plain text stays plain")
@@ -586,7 +721,8 @@ func selftest() {
 
     // Real connections over loopback, on test ports (the real one would reach a running Psst)
     let testPort: NWEndpoint.Port = 47831, relayPort: NWEndpoint.Port = 47832
-    let net = Server(retention: 60), mid = Server(retention: 60)
+    let net = Server(retention: 60), mid = Server(retention: 60), netID = Identity()
+    net.identity = netID  // proves itself on every line; mid, like an older Psst, doesn't
     var dials = 0
     mid.dial = { host, _ in
         dials += 1
@@ -679,8 +815,16 @@ func selftest() {
     check(far.contains { $0.t == "you" && $0.from == "far" } && far.contains { $0.text == "hi from afar" },
           "a far Mac reaches the host through one in between")
     check(mid.clients.isEmpty, "the Mac in between only passes traffic on")
+    check(!direct.contains { $0.t == "host" } && !far.contains { $0.t == "host" }, "a host's proof stays on its own line, relayed or not")
     let tooFar = talk(relayPort, [Msg(t: "via", text: net.id, ts: Double(maxHops)), Msg(t: "hello", from: "x")], wait: 0.5) { _ in false }
     check(dials == 1 && !tooFar.contains { $0.t == "you" }, "relaying stops after \(maxHops) hops")
+    let proven = Line(NWConnection(to: .hostPort(host: "127.0.0.1", port: testPort), using: .tcp))
+    let unproven = Line(NWConnection(to: .hostPort(host: "127.0.0.1", port: relayPort), using: .tcp))
+    proven.start(); unproven.start()
+    unproven.send(Msg(t: "via", text: net.id, ts: 0))
+    RunLoop.main.run(until: Date() + 0.4)
+    check(proven.peerKey == publicKey(netID) && unproven.peerKey == nil, "a host proves its identity; one that can't (older Psst) proves nothing")
+    proven.close(); unproven.close()
     net.stop()
     let woke = Server(retention: 60)  // startHost after a wake: the old listener is still closing
     woke.start(port: testPort, advertise: false)
@@ -719,6 +863,10 @@ func selftest() {
           "both ends of a line derive the same key; anyone else a different one")
     check(tagVersion(URL(string: "https://github.com/sbrothers7/psst/releases/tag/v1.4.0")) == "1.4.0"
           && tagVersion(URL(string: "https://github.com/sbrothers7/psst/releases")) == nil && tagVersion(nil) == nil, "version from the latest release's tag")
+    let log = "# Changes\n\n## 1.4.0 · soon\n- d\n\n## 1.3.1\n- c\n\n## v1.3.0\n- a\n- b\n\n## 1.2.0\n- old"
+    let news = changes(log, from: "1.2.0", to: "1.3.1")
+    check(news.map(\.version) == ["1.3.1", "1.3.0"] && news[1].notes == "- a\n- b" && changes("", from: "1", to: "2").isEmpty,
+          "what's new: versions after this one up to the latest, newest first")
     check(isNewer("1.10", than: "1.9") && isNewer("1.3.1", than: "1.3") && isNewer("1.4", than: "1.3.1") && isNewer("1.0\n", than: "0") && !isNewer("1.2", than: "1.2") && !isNewer("1.1", than: "1.2") && isNewer("1.1.2-1", than: "1.1.2") && isNewer("1.1.3", than: "1.1.2-1") && !isNewer("1.1.2", than: "1.1.2-1"),
           "version compare")
     check(updateText(nil, state: nil, current: "1.1") == ("Psst 1.1", false) && updateText("1.1", state: nil, current: "1.1") == ("Psst 1.1 is up to date", false)

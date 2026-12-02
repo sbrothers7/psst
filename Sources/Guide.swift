@@ -5,21 +5,30 @@ import AppKit
 let commands: [(name: String, args: [String], help: String)] = [  // help fits one line of the guide; * = required
     ("/online", ["username"], "see who is online"),
     ("/status", ["0|1|2"], "0 online · 1 do not disturb · 2 invisible"),
-    ("/ping", ["username*"], "flash your name on their screen (once every 30 s)"),
+    ("/ping", ["username*"], "flash your name on their screen (once every 5 s)"),
     ("/room", ["create|set|member*"], "make a room, change one, or see who's in it · /r, /r c"),
     ("/browse", ["room name"], "browse rooms on the network"),
     ("/join", ["room name", "password"], "switch rooms, or join with an invite or password · /j"),
     ("/request", ["room name*"], "ask to join a room (once a minute) · /rq"),
     ("/accept", ["username|all"], "accept room join request · /a"),
     ("/invite", ["username*"], "invite someone to this room · /i"),
-    ("/leave", ["silent"], "leave this room; silent: without telling it"),
+    ("/leave", ["silent"], "leave this room or DM; silent: without telling the room"),
     ("/nick", ["nickname"], "set your name in this room (blank to clear)"),
     ("/friend", ["list|add|remove|rename*", "username", "nickname"], "manage friends; rename: a name only you see"),
     ("/block", ["username"], "block or unblock (blank to list)"),
-    ("/history", ["on|off"], "on (1): keep messages and scroll back; off (0): they fade"),
+    ("/dm", ["username*", "message"], "messages only they can read; just a name: talk to them until /leave"),
+    ("/timer", ["1h|1d|1w|4w|never"], "in a DM: when its messages disappear, for both of you"),
+    ("/reply", ["message*"], "answer the last message here, quoted; or right-click one"),
+    ("/react", ["emoji"], "react to the last message here (👍 if blank); or right-click one"),
+    ("/undo", [], "take back your last message, within 30 s"),
+    ("/poll", ["name", "duration", "question", "options"], "lunch 10m \"Where to eat?\" pizza tacos · [name]: show it · [name] close"),
+    ("/roll", ["sides"], "roll a die (6 sides if blank); the host rolls it"),
+    ("/flip", [], "flip a coin; the host flips it"),
     ("/messages", ["on|off"], "off (0): stay online, but receive nothing new · /m"),
     ("/help", ["command"], "the help page, or one command on it"),
     ("/settings", [], "open settings"),
+    ("/uptime", [], "how long the host has been up, and whether it's verified"),
+    ("/version", [], "your version, and whether an update is waiting"),
     ("/key", ["username"], "key code to compare in person"),
     ("/trust", ["username*"], "trust someone's new key"),
     ("/quit", [], "quit Psst (⌘Q)"),
@@ -207,6 +216,8 @@ struct Ctx {
     var owner = "", bans: [String] = []                    // this room's creator (who can kick and ban) and who is banned
     var status = 0, busy: [String] = []                    // mine (see statusNames), and who is in do not disturb
     var aliases: [String: String] = [:]                    // friend -> the nickname I gave them
+    var unread: [String: Int] = [:]                        // room -> messages there since I last switched to it
+    var polls: [String] = []                               // this room's polls by name, newest first
 }
 
 /// What you can do to someone, after picking them from a list.
@@ -329,19 +340,23 @@ func suggest(_ text: String, _ c: Ctx) -> [Suggestion] {
             }
         case ("/join", 1):
             let can = Set(c.joined + c.invited.filter { c.types[$0] != 1 } + c.types.filter { $0.value == 3 }.map(\.key))
-            return plain(can.sorted()) + c.locked.filter { !can.contains($0) && fits($0) }.map { Suggestion(label: $0, detail: "password", replace: base + $0 + " ") }
+            return plain(can.sorted()).map { s in var s = s; s.detail = c.unread[s.label].map { "\($0) new" } ?? ""; return s } + c.locked.filter { !can.contains($0) && fits($0) }.map { Suggestion(label: $0, detail: "password", replace: base + $0 + " ") }
         case ("/request", 1): return plain(c.open.keys.sorted().filter { !c.joined.contains($0) && c.types[$0] != 1 && c.types[$0] != 3 })
         case ("/accept", 1): return plain(c.requests.reversed() + ["all"])
         case ("/invite", 1): return plain(others.filter { !c.members.contains($0) })
         case ("/block", 1): return plain(others + c.blocked.filter { !c.roster.contains($0) })
         case ("/key", 1): return plain(others)
         case ("/ping", 1): return plain(others)
+        case ("/dm", 1): return others.filter(fits).map { Suggestion(label: $0, replace: base + $0 + " ") }  // then the message
+        case ("/react", 1): return plain(reactEmoji)
         case ("/trust", 1): return plain(c.changed)
-        case ("/history", 1), ("/messages", 1): return plain(["on", "off"])
+        case ("/messages", 1): return plain(["on", "off"])
+        case ("/poll", 1): return plain(c.polls)
         case ("/help", 1):  // every command with its format; picking one opens the help page there
             return commands.filter { fits(String($0.name.dropFirst())) || fits($0.name) }
                 .map { Suggestion(label: usage($0), detail: $0.help, replace: "/help " + $0.name.dropFirst(), run: true) }
         case ("/leave", 1): return plain(["silent"])
+        case ("/timer", 1): return dmTimes.filter { fits($0.word) }.map { Suggestion(label: $0.word, detail: $0.label, replace: base + $0.word, run: true) }
         case ("/friend", 1): return plain(["list ", "add ", "remove ", "rename "])
         case ("/friend", 2) where words[0] == "rename":  // then type the nickname
             return c.friends.filter(fits).map { Suggestion(label: $0, detail: c.aliases[$0] ?? "", replace: base + $0 + " ") }

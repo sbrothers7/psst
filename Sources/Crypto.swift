@@ -26,10 +26,10 @@ func fingerprint(_ key: String) -> String {
 }
 
 /// Same key on both ends: me × them == them × me.
-func pairKey(_ me: Identity, _ them: String) -> SymmetricKey? {
+func pairKey(_ me: Identity, _ them: String, for use: String = "psst-e2ee-v1") -> SymmetricKey? {
     guard let d = Data(base64Encoded: them), let pub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: d),
           let secret = try? me.sharedSecretFromKeyAgreement(with: pub) else { return nil }
-    return secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data("psst-e2ee-v1".utf8), sharedInfo: Data(), outputByteCount: 32)
+    return secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(use.utf8), sharedInfo: Data(), outputByteCount: 32)
 }
 
 func binding(_ room: String, _ from: String, _ ct: Data) -> Data {
@@ -59,11 +59,38 @@ func open(ct: String, wrap: String, room: String, from: String, senderKey: Strin
     return String(data: text, encoding: .utf8)
 }
 
+/// What a private-room message is sealed to: its room, and for a reaction, poll or vote also what it is and what it's
+/// for, so a host can't turn one into another. A plain message: the room alone, as before.
+func sealedRoom(_ room: String, kind: String?, re: String?) -> String { kind.map { "\(room)\n\($0)\n\(re ?? "")" } ?? room }
+
 /// Trust on first use: the first key seen for a name is remembered. Returns false if `key` differs from it.
 func pinned(_ pins: inout [String: String], _ name: String, _ key: String) -> Bool {
     if let old = pins[name] { return old == key }
     pins[name] = key
     return true
+}
+
+/// Earlier names of the Mac now called `name`: names kept with the same key that aren't online. What this Mac kept
+/// under them (friend, block, nickname) moves to `name`; renames missed while away all land on the newest name.
+/// Moving them waits for ownerProof: anyone can send someone's public key, as they can their name#tag.
+func formerNames(of name: String, key: String, pins: [String: String], online: Set<String>) -> [String] {
+    guard pins[name] == nil || pins[name] == key else { return [] }  // the name was someone else's: the key warning says so
+    return pins.filter { $0.value == key && $0.key != name && !online.contains($0.key) }.keys.sorted()
+}
+
+/// The answer to "do you own your key?": a code only the key's owner and the one asking can make (their key x mine),
+/// over the asker's one-time code and the name the owner goes by, so it can't be replayed or passed on for another name.
+func ownerProof(_ code: String, name: String, me: Identity, them: String) -> String? {
+    guard let k = pairKey(me, them, for: "psst-owner-v1") else { return nil }
+    return Data(HMAC<SHA256>.authenticationCode(for: Data("\(code)\n\(name)".utf8), using: k)).base64EncodedString()
+}
+
+/// The host's first word on every new line: a code only the owner of an identity can make, over both of that line's
+/// one-time keys (the dialling side's first), so a Mac in the middle can't pass it on as its own. The host makes it
+/// with its identity and the dialler's one-time key; the dialler checks it with its one-time key and the host's identity.
+func hostProof(_ me: Identity, _ them: String, line: Data) -> String? {
+    guard let k = pairKey(me, them, for: "psst-host-v1") else { return nil }
+    return Data(HMAC<SHA256>.authenticationCode(for: line, using: k)).base64EncodedString()
 }
 
 /// This Mac's identity, in a file only this user can read. Created on first launch.

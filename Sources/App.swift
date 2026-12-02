@@ -29,20 +29,34 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
     }
     var fails: [String: Int] = [:], downUntil: [String: Date] = [:], sleptAt: Date?  // see electHost, onWake
     var viaID = "", viaSince = 0.0, dialed = "", hops = 0  // the host this Mac is on, the Mac it dialled, how far
+    var hostVersion: String?  // its Psst; nil: older than 1.3 (see oldHost)
+    var warnedHosts: Set<String> = []  // keys of hosts not met before, already warned about (see checkHost)
     var prevRoom = "public", lastSeen = 0.0  // to pick up where we were after reconnecting
     var me = "" { didSet { showState() } }  // "": not connected
     var roster: [String] = [] { didSet { showState() } }  // who's online
-    var room = "public", via = "", rooms: Set<String> = [], invited: Set<String> = []
+    var room = "public", via = "", rooms: Set<String> = [], invited: Set<String> = []  // room "@ana": a DM with ana
+    var roomBeforeDM = "public", savedDMs: [SavedDM] = [], dmsLoaded = false  // /leave goes back to it; see loadDMs
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let trayDot = Dot()  // on the menu bar icon (see showState)
     lazy var stackWidth = stack.widthAnchor.constraint(equalToConstant: barWidth)  // follows Size (applyScale)
     let countDot = NSTextField(labelWithString: "●"), countLabel = NSTextField(labelWithString: "")  // in the chat bar: ● online now
     let roomLock = NSImageView()  // left of the count, in a private (encrypted) room
     var onWiFi: Bool { netAds.isEmpty && onlyWiFi(hosts.filter { ad($0)?.id != server?.id }.map { $0.interfaces.map(\.name) }) }
-    let stack = NSStackView(), field = NSTextField(), hintLabel = NSTextField(wrappingLabelWithString: "")
+    let stack = NSStackView(), field = NSTextField(), hintLabel = NSTextField(wrappingLabelWithString: "")  // the guide's header
+    let hintList = NSTextView(), hintScroll = NSScrollView()  // the guide's rows; scrolls past 10
+    var hintsDrawn = ""  // what the guide last showed and where its pick was: the list scrolls to the pick only when it changes
     let feedDoc = Flipped()
     var seen = Set<String>()  // messages already shown (time + sender), so a replay never repeats one
-    var history: Bool { d.bool(forKey: "history") }  // /history on: messages stay and the feed scrolls back
+    var reactions: [String: [String: String]] = [:]  // message key -> who -> their emoji on it
+    var polls: [String: Poll] = [:], votes: [String: [String: Int]] = [:]  // poll key -> the poll; who -> option
+    var pollWindows: [String: PollPanel] = [:], pollTimer: Timer?  // see showPoll, tickPolls
+    var lastPoll: [String: String] = [:], myLast: [String: Double] = [:]  // room -> its latest poll; my latest message (/undo)
+    var lastHeard: [String: Said] = [:], replyTo: Said?  // room -> the latest message from someone else; what I'm answering
+    var editing: String?  // the key of my message being edited (↑ with nothing typed)
+    var sentCommands: [String] = [], cmdPos: Int?  // commands sent this session, oldest first; which one ↑ after / shows
+    var unread: [String: Int] = [:] { didSet { showUnread() } }  // room -> messages there since I last switched to it
+    var friendLeft: [String: Date] = [:]  // friend -> when they went offline (see cameOnline)
+    weak var ctxRow: Row?  // the message right-clicked
     let grip = NSImageView(), ctx = NSMenu()
     var feed: Panel!, input: Panel!, hints: Panel!
     var suggestions: [Suggestion] = [], pick = 0
@@ -53,18 +67,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
     let tabs = NSTabView(), peopleBox = NSStackView(), aboutBox = NSStackView()  // settings: Profile is `box`
     let peopleScroll = NSScrollView(), peopleNote = NSTextField(labelWithString: "")
     let nameField = NSTextField(), nameNote = NSTextField(wrappingLabelWithString: "")
+    let dmTimerNote = NSTextField(wrappingLabelWithString: "From both Macs. Each DM has one timer for both of you; change it inside one with /timer.")
     let lockBox = NSButton(checkboxWithTitle: "Lock overlay position", target: nil, action: nil)
+    let trayBox = NSButton(checkboxWithTitle: "Show Psst in the menu bar (hidden: /settings or open Psst again)", target: nil, action: nil)
     let loginBox = NSButton(checkboxWithTitle: "Open Psst at login", target: nil, action: nil)
     let updateBox = NSButton(checkboxWithTitle: "Install automatically, checking", target: nil, action: nil)
     let updateLabel = NSTextField(labelWithString: "Psst \(appVersion)")
     let checkButton = NSButton(title: "Check Now", target: nil, action: nil), updateNowButton = NSButton(title: "Update Now", target: nil, action: nil)
     var latest: String? { didSet { showState() } }  // newest version on GitHub, once looked
+    var updateWindow: NSWindow?, updateButtons: [NSButton] = []  // see showUpdate
+    let updateStatus = NSTextField(labelWithString: "")
     var updateState: String?  // what the updater is doing
     let filterBox = NSButton(checkboxWithTitle: "Hide swearing and NSFW words", target: nil, action: nil)
     let typingBox = NSButton(checkboxWithTitle: "Show typing indicators, and share mine", target: nil, action: nil)
     let mentionBox = NSButton(checkboxWithTitle: "Play a sound when someone @mentions me", target: nil, action: nil)
+    let showMineBox = NSButton(checkboxWithTitle: "Show my name and picture on my messages", target: nil, action: nil)
     let pingsBox = NSButton(checkboxWithTitle: "Let people ping me (flashes their name on my screen)", target: nil, action: nil)
-    let scaleSlider = NSSlider(value: 1, minValue: 0.7, maxValue: 1.6, target: nil, action: nil), scaleValue = NSTextField(labelWithString: "100%")
+    let scaleSlider = NSSlider(value: 1, minValue: 0.7, maxValue: 1.6, target: nil, action: nil), scaleValue = NSTextField(string: "100")  // type any size between 70 and 160
     let receiveBox = NSButton(checkboxWithTitle: "Receive messages (off: stay online, see nothing new)", target: nil, action: nil)
     let saveButton = NSButton(title: "Save", target: nil, action: nil)
     let shortcutButton = NSButton(title: "", target: nil, action: nil)
@@ -98,6 +117,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
     var known: [String: String] = [:]        // name -> latest public key seen from the host
     var members: [String: [String: String]] = [:] { didSet { showState() } }  // private room -> member name -> public key
     var changed: [String: String] = [:]      // name -> new key that doesn't match the remembered one
+    var proving: [String: (code: String, key: String)] = [:]  // new name -> what I asked them to prove (see ownerProof)
     var openRooms: [String: Int] = [:]       // private rooms on the network -> people in each
     var locked: Set<String> = []             // rooms that take a password
     var roomDescs: [String: String] = [:]    // room -> description
@@ -119,11 +139,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         set { d.set(newValue, forKey: "blocked") }
     }
 
+    /// Opening Psst again while it runs (Finder, Spotlight): settings, the way back when the menu bar icon is hidden.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showSettings(welcome: name == nil)
+        return false
+    }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         let f = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
         if d.bool(forKey: "invisible") { d.set(2, forKey: "status"); d.removeObject(forKey: "invisible") }  // Psst 1.0 kept a bool
         d.register(defaults: ["cooldown": 10.0, "retention": 600.0, "status": 0, "pings": true, "receive": true, "invites": "everyone",
-                              "color": "auto", "picKind": "none", "history": false, "filter": true, "typing": true, "mentionSound": true, "alignMine": "left", "alignOthers": "left", "scale": 1.0, "autoUpdate": true, "updateEvery": 86400.0, "hotKeyCode": kVK_Space, "hotKeyMods": optionKey, "hotKeyLabel": "⌥Space",
+                              "color": "auto", "picKind": "none", "filter": true, "typing": true, "trayIcon": true, "mentionSound": true, "alignMine": "left", "alignOthers": "left", "scale": 1.0, "dmTimer": 604800.0, "autoUpdate": true, "updateEvery": 86400.0, "hotKeyCode": kVK_Space, "hotKeyMods": optionKey, "hotKeyLabel": "⌥Space",
                               "x": f.minX + 12, "y": f.minY + 12])
         buildUI()
         registerHotKey()
@@ -151,6 +177,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
     func buildUI() {
         status.button?.image = NSImage(systemSymbolName: "bubble.left", accessibilityDescription: "Psst")
         status.button?.appearsDisabled = true
+        status.isVisible = d.bool(forKey: "trayIcon")
         if let b = status.button {
             trayDot.wantsLayer = true
             trayDot.layer?.cornerRadius = 3.5
@@ -179,7 +206,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
             stack.topAnchor.constraint(equalTo: feedDoc.topAnchor),
             stackWidth,
         ])
-        let scroll = NSScrollView(frame: feed.contentView!.bounds)  // scrolls back once /history is on
+        let scroll = NSScrollView(frame: feed.contentView!.bounds)  // scrolls back while the chat bar is open
         scroll.autoresizingMask = [.width, .height]
         scroll.drawsBackground = false
         scroll.contentView.drawsBackground = false
@@ -214,7 +241,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         roomLock.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Encrypted room")
         roomLock.symbolConfiguration = .init(pointSize: 11 * uiScale, weight: .regular)
         roomLock.contentTintColor = .secondaryLabelColor
-        roomLock.toolTip = "This room is end-to-end encrypted"
         roomLock.isHidden = true
         roomLock.setContentHuggingPriority(.required, for: .horizontal)
         let row = NSStackView(views: [grip, field, roomLock, countDot, countLabel])
@@ -230,10 +256,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         input.contentView!.addSubview(p)
 
         hints = Panel(NSRect(x: 0, y: 0, width: barWidth, height: 20))
-        hints.canKey = false
-        hints.ignoresMouseEvents = true
+        hints.canKey = false  // takes the scroll wheel, never the keyboard
         hintLabel.preferredMaxLayoutWidth = barWidth - 20
-        let hp = pill(hintLabel)
+        hintList.isEditable = false
+        hintList.isSelectable = false
+        hintList.drawsBackground = false
+        hintList.textContainerInset = .zero
+        hintList.textContainer?.lineFragmentPadding = 0  // lines up with the header label
+        hintScroll.documentView = hintList
+        hintScroll.drawsBackground = false
+        hintScroll.hasVerticalScroller = true
+        hintScroll.scrollerStyle = .overlay
+        hintScroll.verticalScrollElasticity = .none
+        let hintBox = Flipped()  // header on top, the list scrolling under it (see updateHints)
+        hintBox.addSubview(hintLabel)
+        hintBox.addSubview(hintScroll)
+        let hp = pill(hintBox)
         hp.frame = hints.contentView!.bounds
         hp.autoresizingMask = [.width, .height]
         hints.contentView!.addSubview(hp)
@@ -246,15 +284,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
 
     /// The menu bar dot (see trayDotColor) and the chat bar's online count: the room's, inside a private room.
     func showState() {
-        let color = trayDotColor(connected: !me.isEmpty, wifiOnly: onWiFi, update: updateText(latest, state: nil).canUpdate)
+        let color = trayDotColor(connected: !me.isEmpty, wifiOnly: onWiFi, update: updateText(latest, state: nil).canUpdate && !updateSkipped)
         trayDot.isHidden = color == nil
         trayDot.layer?.backgroundColor = color?.cgColor
         countDot.textColor = me.isEmpty ? .tertiaryLabelColor : .systemGreen
-        let inRoom = room != "public"
-        let n = inRoom ? members[room]?.count ?? 0 : roster.count
+        let inRoom = room != "public", dm = room.hasPrefix("@") ? String(room.dropFirst()) : nil
+        let n = dm.map { roster.contains($0) ? 1 : 0 } ?? (inRoom ? members[room]?.count ?? 0 : roster.count)
         roomLock.isHidden = !inRoom
+        roomLock.toolTip = dm == nil ? "This room is end-to-end encrypted" : "Direct messages are end-to-end encrypted"
         countLabel.stringValue = "\(n)"
-        countLabel.toolTip = inRoom ? "\(n) online in #\(room)" : "\(n) online now"
+        countLabel.toolTip = dm.map { "\(shown($0)) is " + (n == 1 ? "online" : "offline") } ?? (inRoom ? "\(n) online in #\(room)" : "\(n) online now")
     }
 
     func registerHotKey() {
@@ -333,25 +372,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
     func show(_ text: NSAttributedString) { addRow(bubble(text), right: false, ts: Date().timeIntervalSince1970) }
 
     /// A chat message: the name (and picture, if they set one) above the bubble; mine tinted. Each side is a setting.
-    func showMessage(_ m: Msg, text: NSAttributedString) {
+    /// `raw`: the text as sent. `dm`: who a direct message is with.
+    @discardableResult func showMessage(_ m: Msg, text: NSAttributedString, raw: String = "",
+                                        dm: String? = nil, keep: Bool = false) -> Row {
         let from = m.from ?? "?", mine = from == me, r = m.room ?? "public"
         let right = d.string(forKey: mine ? "alignMine" : "alignOthers") == "right"
         let col = NSStackView()
         col.orientation = .vertical
         col.alignment = right ? .trailing : .leading
         col.spacing = 2
-        let head = NSMutableAttributedString()
-        if !mine {  // name, its #tag dimmed (not after a nickname), ◆ for the room's creator
+        let head = NSMutableAttributedString(), withMine = !mine || d.bool(forKey: "showMine")  // Settings: my name and picture too
+        if withMine {  // name, its #tag dimmed (not after a nickname), ◆ for the room's creator
             let alias = friendNames[from] ?? m.nick, (plain, tag) = splitTag(from)
             head.append(NSAttributedString(string: alias ?? plain, attributes: [.font: NSFont.systemFont(ofSize: 11 * uiScale, weight: .semibold), .foregroundColor: nameColor(from, m.color)]))
             if alias == nil, let tag { head.append(NSAttributedString(string: "#" + tag, attributes: [.font: NSFont.systemFont(ofSize: 11 * uiScale, weight: .light), .foregroundColor: NSColor.tertiaryLabelColor])) }
             if r != "public" && roomOwner[r] == from { head.append(NSAttributedString(string: " ◆", attributes: [.font: NSFont.systemFont(ofSize: 11 * uiScale), .foregroundColor: nameColor(from, m.color)])) }
         }
-        if r != "public" { head.append(NSAttributedString(string: (mine ? "" : " · ") + "#" + r, attributes: [.font: NSFont.systemFont(ofSize: 11 * uiScale), .foregroundColor: NSColor.secondaryLabelColor])) }
+        if r != "public" { head.append(NSAttributedString(string: (head.length > 0 ? " · " : "") + "#" + r, attributes: [.font: NSFont.systemFont(ofSize: 11 * uiScale), .foregroundColor: NSColor.secondaryLabelColor])) }
+        if let dm { head.append(NSAttributedString(string: (head.length > 0 ? " · " : "") + (mine ? "to \(shown(dm))" : "direct"), attributes: [.font: NSFont.systemFont(ofSize: 11 * uiScale), .foregroundColor: NSColor.secondaryLabelColor])) }
         if head.length > 0 { col.addArrangedSubview(NSTextField(labelWithAttributedString: head)) }
-        col.addArrangedSubview(bubble(text, tint: mine))
+        let b = bubble(text, tint: mine)
+        col.addArrangedSubview(b)
         var views: [NSView] = [col]
-        if !mine, let img = pics[from].flatMap({ avatarImage($0, name: from, color: nameColor(from, m.color)) }) {
+        if withMine, let img = (mine ? myPic : pics[from]).flatMap({ avatarImage($0, name: from, color: nameColor(from, m.color), side: 22 * uiScale) }) {
             let v = NSImageView(image: img)
             v.widthAnchor.constraint(equalToConstant: 22 * uiScale).isActive = true
             v.heightAnchor.constraint(equalToConstant: 22 * uiScale).isActive = true
@@ -360,7 +403,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         let line = NSStackView(views: views)
         line.alignment = .bottom
         line.spacing = 6
-        addRow(line, right: right, ts: m.ts ?? Date().timeIntervalSince1970)
+        let row = addRow(line, right: right, ts: m.ts ?? Date().timeIntervalSince1970, keep: keep)
+        (row.msg, row.text, row.col) = (m, raw, col)
+        return row
     }
 
     func bubble(_ text: NSAttributedString, tint: Bool = false) -> Bubble {
@@ -381,10 +426,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
     }
 
     /// Adds a feed row in time order, so history replayed from the host slots in above newer rows.
-    /// `keep`: it stays until removed, instead of fading.
+    /// `keep`: it never fades (typing).
     @discardableResult func addRow(_ content: NSView, right: Bool, ts: Double, keep: Bool = false) -> Row {
         let row = Row()
-        row.ts = ts
+        (row.ts, row.keep, row.shownAt) = (ts, keep, Date().timeIntervalSince1970)
         content.translatesAutoresizingMaskIntoConstraints = false
         row.addSubview(content)
         NSLayoutConstraint.activate([
@@ -397,28 +442,35 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
         let rows = stack.arrangedSubviews
         stack.insertArrangedSubview(row, at: rows.firstIndex { (($0 as? Row)?.ts ?? 0) > ts } ?? rows.count)
         row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        while stack.arrangedSubviews.count > (history ? 300 : 8) { drop(stack.arrangedSubviews[0]) }
+        while stack.arrangedSubviews.count > 300 { drop(stack.arrangedSubviews[0]) }
         fitFeed()
-        if !history, !keep { fade(row) }
+        if !keep, !input.isVisible { fade(row) }
         return row
     }
 
-    func fade(_ row: NSView) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + d.double(forKey: "cooldown")) { [weak self, weak row] in
-            guard let self, let row, !self.history else { return }  // history turned on meanwhile: it stays
-            NSAnimationContext.runAnimationGroup({ $0.duration = 0.5; row.animator().alphaValue = 0 }) { [weak self] in self?.drop(row) }
+    /// Messages stay. With the chat bar closed, each shows for a few seconds (Settings > Chat), then hides until the
+    /// bar opens again, scrolled to the newest.
+    func fade(_ row: Row, after wait: Double? = nil) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (wait ?? d.double(forKey: "cooldown"))) { [weak self, weak row] in
+            guard let self, let row, !row.isHidden, !self.input.isVisible else { return }
+            NSAnimationContext.runAnimationGroup({ $0.duration = 0.5; row.animator().alphaValue = 0 }) { [weak self, weak row] in
+                guard let self, let row, !self.input.isVisible else { return }  // opened meanwhile: showFeed brought it back
+                row.isHidden = true
+                self.fitFeed()
+            }
         }
     }
 
-    /// /history on: every message stays and the feed scrolls back. Off: back to fading, newest few first.
-    func setHistory(_ on: Bool) {
-        d.set(on, forKey: "history")
-        if !on {
-            stack.arrangedSubviews.dropLast(8).forEach(drop)
-            stack.arrangedSubviews.forEach(fade)
+    /// The chat bar opened: every message back. Closed: each goes once its few seconds are up.
+    func showFeed(_ open: Bool) {
+        let rows = stack.arrangedSubviews.compactMap { $0 as? Row }.filter { !$0.keep }, now = Date().timeIntervalSince1970
+        for row in rows {
+            if open {
+                row.isHidden = false
+                NSAnimationContext.runAnimationGroup { $0.duration = 0.15; row.animator().alphaValue = 1 }
+            } else if !row.isHidden { fade(row, after: max(0, row.shownAt + d.double(forKey: "cooldown") - now)) }
         }
         fitFeed()
-        show(on ? "history on: messages stay; scroll up for older ones" : "history off: messages fade again", dim: true)
     }
 
     func drop(_ v: NSView) {
@@ -429,20 +481,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDel
 
     /// The feed grows upward with its rows up to a cap, then scrolls. It stays at the newest unless you scrolled up.
     func fitFeed() {
-        let h = stack.fittingSize.height, shown = max(min(h, history ? 320 : 480), 1)
+        let h = stack.fittingSize.height, shown = max(min(h, input.isVisible ? 320 : 480), 1)
         let atEnd = feedDoc.visibleRect.maxY >= feedDoc.frame.height - 4
         feedDoc.frame = NSRect(x: 0, y: 0, width: barWidth, height: h)
         feed.setFrame(NSRect(x: feed.frame.minX, y: feed.frame.minY, width: barWidth, height: shown), display: true)
-        if atEnd || !history { feedDoc.scroll(NSPoint(x: 0, y: max(h - shown, 0))) }
+        if atEnd || !input.isVisible { feedDoc.scroll(NSPoint(x: 0, y: max(h - shown, 0))) }
         updateClickThrough()
     }
 
     /// The feed is a full-width column, but only its bubbles take the mouse (to drag, or right-click); the rest is
-    /// click-through to whatever is behind. With history on it takes the mouse anywhere over it, to scroll.
+    /// click-through to whatever is behind. With the chat bar open it takes the mouse anywhere over it, to scroll.
     func updateClickThrough() {
         let p = NSEvent.mouseLocation
-        var over = feed.frame.contains(p) && (history || !d.bool(forKey: "locked"))
-        if over, !history {
+        var over = feed.frame.contains(p) && (input.isVisible || !d.bool(forKey: "locked"))
+        if over, !input.isVisible {
             var v = feed.contentView?.hitTest(feed.convertPoint(fromScreen: p))
             while let x = v, !(x is Bubble) { v = x.superview }
             over = v != nil
@@ -475,6 +527,7 @@ extension App {
             return i
         }
         if menu === ctx {
+            messageItems(menu)
             add("Lock position", #selector(toggleLock), on: d.bool(forKey: "locked"))
             add("Reset position", #selector(resetPosition))
             return
@@ -500,7 +553,7 @@ extension App {
 
         add("Settings…", #selector(openSettings))
         add("Help…", #selector(openHelp))
-        if updateText(latest, state: nil).canUpdate { add("Update available: \(latest!)…", #selector(updateNow)) }
+        if updateText(latest, state: nil).canUpdate { add("Update available: \(latest!)…", #selector(showUpdate)) }
         else { add("Psst \(appVersion) · auto update: " + (d.bool(forKey: "autoUpdate") ? "on" : "off")) }
         menu.addItem(NSMenuItem(title: "Quit Psst", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }

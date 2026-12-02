@@ -156,14 +156,20 @@ struct Msg: Codable {
     var tag: String? = nil            // hello/nick: my permanent 4-digit tag; the host shows me as name#tag
     var addrs: [String]? = nil        // hello: my network addresses; addrs: where the next host can be (see shareAddrs)
     var ad: [String: String]? = nil   // ad: a host's advert (see Server.advertise), asked for directly
+    var proof: String? = nil          // prove: my one-time code; proof: the answer (see ownerProof)
+    var kind: String? = nil           // say: "edit" new text for my message `re`, "react" an emoji on `re`, "poll" a question then options
+                                      // one a line, "vote" an option number for the poll `re`; none: a message
+    var re: String? = nil             // say: the message a reaction or vote is for, as "ts from" (see Row.key)
 }
 
 // MARK: - Wire: one TCP connection, encrypted
 //
 // Each side's first line is a fresh Curve25519 public key; every line after is one JSON Msg sealed with ChaChaPoly,
 // in base64. Someone watching the network sees which Macs talk, never what they say: names, messages, addresses.
-// Nothing proves who is at the other end (private rooms check that themselves), so someone sitting in the middle
-// of a connection and passing it on could still read it. Psst before this can't talk to it (see wireVersion).
+// The answering side's first message proves which identity it owns (see hostProof); the dialling side keeps it as
+// peerKey, and the app checks it against the people it has met. Psst before 1.3 sends no proof and ignores one.
+// ponytail: an older Psst can't prove itself, so a Mac in the middle can pose as one; treat no proof as a failure
+// once every Mac is past 1.3.
 
 let wireVersion = "2"  // in every advert; Macs without it speak plain JSON and are left out of the election
 
@@ -178,11 +184,13 @@ final class Line {
     let conn: NWConnection
     var onMsg: (Msg) -> Void = { _ in }
     var onClose: () -> Void = {}
-    private var buf = Data(), closed = false, dead = false
+    let identity: Identity?            // the answering side: proved first on every line. nil: the dialling side
+    private(set) var peerKey: String?  // the dialling side: the identity the other end proved. nil: no proof (older Psst)
+    private var buf = Data(), closed = false, dead = false, first = true
     private let mine = Curve25519.KeyAgreement.PrivateKey()
-    private var key: SymmetricKey?, queued: [Msg] = []  // sent before the other side's key arrived
+    private var key: SymmetricKey?, theirs = Data(), queued: [Msg] = []  // sent before the other side's key arrived
 
-    init(_ conn: NWConnection) { self.conn = conn }
+    init(_ conn: NWConnection, identity: Identity? = nil) { (self.conn, self.identity) = (conn, identity) }
 
     func start() {
         conn.stateUpdateHandler = { [weak self] state in
@@ -221,15 +229,24 @@ final class Line {
     private func got(_ line: Data) {
         guard let raw = Data(base64Encoded: line) else { return close() }
         guard let key else {
-            guard let theirs = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw), let k = lineKey(mine, theirs) else { return close() }
-            self.key = k
+            guard let pub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw), let k = lineKey(mine, pub) else { return close() }
+            (self.key, theirs) = (k, raw)
+            if let identity, let p = hostProof(identity, raw.base64EncodedString(), line: raw + mine.publicKey.rawRepresentation) {
+                send(Msg(t: "host", key: publicKey(identity), proof: p))  // before anything queued
+            }
             let waiting = queued
             queued = []
             waiting.forEach(send)
             return
         }
         guard let box = try? ChaChaPoly.SealedBox(combined: raw), let json = try? ChaChaPoly.open(box, using: key) else { return close() }
-        if let m = try? JSONDecoder().decode(Msg.self, from: json) { onMsg(m) }
+        guard let m = try? JSONDecoder().decode(Msg.self, from: json) else { return }
+        defer { first = false }
+        if first, identity == nil, m.t == "host" {  // only first: a later one is another line's, passed on by an older relay
+            if let k = validKey(m.key), m.proof == hostProof(mine, k, line: mine.publicKey.rawRepresentation + theirs) { peerKey = k }
+            return
+        }
+        onMsg(m)
     }
 
     private func read() {

@@ -22,7 +22,7 @@ final class Server {
     var owners: [String: Int] = [:]        // room -> creator (-1: not back yet after a takeover); closes when they leave
     var requests: [String: [Int]] = [:]    // room -> client ids asking to join, latest last
     var lastAsk: [String: Double] = [:]    // name -> when they last asked; one request a minute
-    var lastPing: [String: Double] = [:]   // name -> when they last pinged someone; one ping every 30 s
+    var lastPing: [String: Double] = [:]   // name -> when they last pinged someone; one ping every 5 s
     var passwords: [String: String] = [:]  // room -> password hash; anyone who has it can join
     var descs: [String: String] = [:]      // room -> description, shown when browsing
     var types: [String: Int] = [:]         // room -> who can get in (see typeNames); none: 0, invite only
@@ -38,6 +38,9 @@ final class Server {
     let id = UUID().uuidString, since = Date().timeIntervalSince1970
     lazy var txt = ["v": wireVersion, "id": id, "since": String(since), "up": "", "upsince": String(Double.infinity), "hops": "0"]  // see advertise
     var shared: [String] = [], holdUntil: [String: Double] = [:]  // addresses last passed on; when new ones may be (see shareAddrs)
+    var checks: [Int: (code: String, me: Identity, hello: Msg)] = [:]  // client -> the owner check it was sent (see hello)
+    var replacedAt: [String: Double] = [:]  // key -> when a Mac with it last took its old connection's place
+    var identity: Identity?  // this Mac's: proved to everyone who connects (see hostProof)
 
     init(retention: Double) { self.retention = retention }
 
@@ -66,7 +69,7 @@ final class Server {
         l.newConnectionHandler = { [weak self] conn in
             guard let self else { return conn.cancel() }
             self.nextID += 1
-            let id = self.nextID, line = Line(conn)
+            let id = self.nextID, line = Line(conn, identity: self.identity)
             var first = true
             line.onMsg = { [weak self, weak line] m in
                 defer { first = false }
@@ -103,6 +106,7 @@ final class Server {
 
     func remove(_ id: Int) {  // disconnected or quit
         guard let gone = clients.removeValue(forKey: id) else { return }
+        checks[id] = nil
         for (room, owner) in owners where owner == id { close(room) }
         for room in gone.rooms where owners[room] != nil { members(room) }
         for r in Array(requests.keys) { requests[r]?.removeAll { $0 == id } }
@@ -163,7 +167,7 @@ final class Server {
             c.addrs = m.addrs.map { Array($0.compactMap(ipv4).map(dotted).prefix(4)) } ?? c.addrs
             c.ready = true
             clients[id] = c
-            c.send(Msg(t: "you", from: c.name))
+            c.send(Msg(t: "you", from: c.name, text: appVersion))  // a host older than 1.3 sends no version (see oldHost)
             if m.t == "hello" {  // everyone's pictures, once; after that only changes travel
                 for o in clients.values where o.ready && !o.hidden && !o.pic.isEmpty && o.name != c.name { c.send(Msg(t: "pic", from: o.name, pic: o.pic)) }
             }
@@ -179,12 +183,22 @@ final class Server {
             }
             roster()
             for r in clients[id]?.rooms ?? [] where r != "public" { members(r) }
+            // Its key on another connection: most likely this Mac's own, dropped without a goodbye and not timed out yet
+            // (so it got name2 above). If it proves it owns the key, it takes that one's place (see replace).
+            if m.t == "hello", !c.key.isEmpty, clients.contains(where: { $0.key != id && $0.value.ready && $0.value.key == c.key }) {
+                let me = Identity(), code = UUID().uuidString
+                checks[id] = (code, me, m)
+                c.send(Msg(t: "prove", key: publicKey(me), proof: code))
+            }
 
         case "say":
             guard c.rooms.contains(room) else { return }
             var out = Msg(t: "say", room: room, from: c.name, ts: Date().timeIntervalSince1970)
             out.color = nameColors.contains { $0.name == m.color } ? m.color : nil
             out.nick = c.nicks[room]
+            out.kind = ["edit", "react", "poll", "vote", "close"].contains(m.kind ?? "") ? m.kind : nil
+            out.re = ["edit", "react", "vote", "close"].contains(out.kind ?? "") ? m.re.map { String($0.prefix(64)) } : nil
+            if out.kind == "edit", out.re?.hasSuffix(" " + c.name) != true { return }  // only their own message ("ts name", see Row.key)
             if room == "public" {
                 let text = String((m.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxText))
                 guard !text.isEmpty else { return }
@@ -199,6 +213,29 @@ final class Server {
             if history.count > maxHistory { history.removeFirst(history.count - maxHistory) }
             send(out, to: room)
             successors.forEach { clients[$0]?.send(Msg(t: "rep", batch: [out])) }
+
+        case "unsay":  // /undo: the sender's own message, within 30 s: gone from history and every screen
+            // ponytail: the next host in line keeps its copy; it only shows if this host goes in the next minute.
+            let now = Date().timeIntervalSince1970
+            guard let ts = m.ts, now - ts <= 30, let i = history.firstIndex(where: { $0.room == room && $0.from == c.name && $0.ts == ts })
+            else { return note("only your own messages, within 30 s of sending", room) }
+            history.remove(at: i)
+            send(Msg(t: "unsay", room: room, from: c.name, ts: ts), to: room)
+
+        case "roll":  // /roll and /flip: the host picks, so no one can make up a result
+            guard c.rooms.contains(room) else { return }
+            let top = min(max(Int(m.text ?? "") ?? 6, 2), 1000)
+            let text = m.text == "flip" ? "🪙 \(c.name) flipped " + (Bool.random() ? "heads" : "tails")
+                : "🎲 \(c.name) rolled \(Int.random(in: 1...top)) (1 to \(top))"
+            send(Msg(t: "note", room: room, text: text), to: room)
+
+        case "dm":  // /dm: sealed for one person and the sender's copy; passed on, never kept
+            guard let ct = m.ct, ct.count <= 4096, let wraps = m.wraps, wraps.count <= 2, wraps.values.allSatisfy({ $0.count <= 128 }),
+                  let to = clients.first(where: { $0.key != id && $0.value.ready && $0.value.name == m.text && !$0.value.hidden })?.value
+            else { return note("no one online named \(m.text ?? "")") }
+            let out = Msg(t: "dm", from: c.name, text: to.name, ts: Date().timeIntervalSince1970, ct: ct, wraps: wraps)
+            to.send(out)
+            c.send(out)
 
         case "create":
             guard !room.isEmpty, !reservedRooms.contains(room) else { return note("#\(room) can't be a room name") }
@@ -319,11 +356,21 @@ final class Server {
             else { return note(whoIs(m.text ?? "", among: [c.name]) == [c.name] ? "you can't ping yourself" : "no one named \(name)") }
             guard !target.value.dnd else { return note("\(name) is in do not disturb") }
             guard !target.value.noPings else { return note("\(name) turned pings off") }
-            let now = Date().timeIntervalSince1970, wait = 30 - (now - (lastPing[c.name] ?? 0))
+            let now = Date().timeIntervalSince1970, wait = 5 - (now - (lastPing[c.name] ?? 0))
             guard wait <= 0 else { return note("you can ping again in \(Int(wait.rounded(.up))) s") }
             lastPing[c.name] = now
             target.value.send(Msg(t: "ping", room: room != "public" && c.rooms.contains(room) ? room : nil, from: c.name))
             note("pinged \(name)")
+
+        case "prove", "proof":  // the key owner check (see ownerProof), passed to one person, never kept. A question reaches
+            // invisible people only from someone in a private room with them, who sees them there anyway.
+            if m.t == "proof", let k = checks.removeValue(forKey: id) {  // the answer to this host's own question
+                if m.proof == ownerProof(k.code, name: c.name, me: k.me, them: c.key) { replace(with: id, hello: k.hello) }
+                return
+            }
+            guard let to = clients.values.first(where: { o in o.ready && o.name == m.text
+                && (m.t == "proof" || !o.hidden || !o.rooms.intersection(c.rooms).subtracting(["public"]).isEmpty) }) else { return }
+            to.send(Msg(t: m.t, from: c.name, key: m.key, proof: m.proof))
 
         case "typing":  // passed on, never kept; invisible people don't show up typing in public
             guard c.rooms.contains(room), !(c.hidden && room == "public") else { return }
@@ -378,6 +425,35 @@ final class Server {
 
         default: break
         }
+    }
+
+    /// A Mac back on a new connection, proven to own its key, takes the place of every other connection with that key
+    /// (its own, dropped without a goodbye, or someone using its key): rooms, rooms created, invites, requests, then
+    /// its name. Once a minute at most per key: two Macs sharing one (a copied identity file) would otherwise keep
+    /// pushing each other off; the second one stays name2.
+    func replace(with id: Int, hello: Msg) {
+        guard var c = clients[id] else { return }
+        let olds = clients.filter { $0.key != id && $0.value.key == c.key }.keys.sorted()
+        if !olds.isEmpty {
+            let now = Date().timeIntervalSince1970
+            guard now - (replacedAt[c.key] ?? 0) > 60 else { return }
+            replacedAt[c.key] = now
+        }
+        for old in olds {
+            guard let o = clients[old] else { continue }
+            for (room, owner) in owners where owner == old { owners[room] = id }
+            for r in Array(invites.keys) where invites[r]?.remove(old) != nil { invites[r]?.insert(id) }
+            for r in Array(requests.keys) { requests[r] = requests[r]?.map { $0 == old ? id : $0 } }
+            c.rooms.formUnion(o.rooms)
+            c.nicks.merge(o.nicks) { mine, _ in mine }
+            clients[id] = c
+            for r in o.rooms.subtracting(["public"]).sorted() { c.send(Msg(t: "joined", room: r, text: "restored")) }
+            remove(old)
+            o.close()
+        }
+        var again = hello
+        again.t = "nick"
+        handle(id, again)  // the old one's name is free now
     }
 
     /// Puts a client in a room (invited, rejoining, or let in after asking). Not someone banned from it.
@@ -541,7 +617,7 @@ final class Server {
         let now = Date().timeIntervalSince1970
         history.removeAll { ($0.ts ?? 0) < now - retention }
         lastAsk = lastAsk.filter { now - $0.value < 60 }
-        lastPing = lastPing.filter { now - $0.value < 30 }
+        lastPing = lastPing.filter { now - $0.value < 5 }
         if let t = tookOver, now - t > 60 {  // a minute after taking over: rooms whose creator never came back close
             for (room, owner) in owners where owner == -1 { close(room) }
             restore = [:]

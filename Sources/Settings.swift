@@ -41,8 +41,13 @@ extension App {
         nameNote.font = .systemFont(ofSize: 11)
         nameNote.textColor = .secondaryLabelColor
         nameNote.preferredMaxLayoutWidth = 260
+        dmTimerNote.font = .systemFont(ofSize: 11)
+        dmTimerNote.textColor = .secondaryLabelColor
+        dmTimerNote.preferredMaxLayoutWidth = 260
         lockBox.target = self
         lockBox.action = #selector(lockChanged)
+        trayBox.target = self
+        trayBox.action = #selector(trayChanged)
         loginBox.target = self
         loginBox.action = #selector(loginChanged)
         checkButton.target = self
@@ -58,14 +63,20 @@ extension App {
         scaleSlider.action = #selector(scaleChanged)
         scaleSlider.numberOfTickMarks = 10  // 70% to 160%, in tens
         scaleSlider.allowsTickMarkValuesOnly = true
-        scaleSlider.isContinuous = false
+        scaleSlider.isContinuous = true  // messages resize as it moves
         scaleSlider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        scaleValue.target = self
+        scaleValue.action = #selector(scaleTyped)
+        scaleValue.alignment = .right
+        scaleValue.widthAnchor.constraint(equalToConstant: 44).isActive = true
         receiveBox.target = self
         receiveBox.action = #selector(receiveChanged)
         pingsBox.target = self
         pingsBox.action = #selector(pingsChanged)
         mentionBox.target = self
         mentionBox.action = #selector(mentionChanged)
+        showMineBox.target = self
+        showMineBox.action = #selector(showMineChanged)
         typingBox.target = self
         typingBox.action = #selector(typingChanged)
         shortcutButton.target = self
@@ -81,6 +92,7 @@ extension App {
             popup("updateEvery", [("every hour", 3600.0), ("every 6 hours", 21600.0), ("every 12 hours", 43200.0), ("every day", 86400.0), ("every week", 604800.0)]),
             popup("alignMine", [("On the left", "left"), ("On the right", "right")]),
             popup("alignOthers", [("On the left", "left"), ("On the right", "right")]),
+            popup("dmTimer", dmTimes.map { ($0.ttl == 0 ? "Never" : $0.label, $0.ttl) }),
         ]
         picPreview.widthAnchor.constraint(equalToConstant: 28).isActive = true
         picPreview.heightAnchor.constraint(equalToConstant: 28).isActive = true
@@ -108,8 +120,9 @@ extension App {
             [label("Chat shortcut"), shortcutButton],
             [label("Messages fade after"), popups[2]],
             [label("My messages"), popups[7]],
+            [none, showMineBox],
             [label("Others' messages"), popups[8]],
-            [label("Size"), NSStackView(views: [scaleSlider, scaleValue])],
+            [label("Size"), NSStackView(views: [scaleSlider, scaleValue, label("%")])],
             [none, receiveBox],
             [none, filterBox],
             [none, typingBox],
@@ -121,9 +134,12 @@ extension App {
             [none, pingsBox],
             [label("Room invites from"), popups[1]],
             [label("When hosting, erase history after"), popups[3]],
+            [label("New DMs disappear after"), popups[9]],
+            [none, dmTimerNote],
         ])
         let general = form([
             [none, loginBox],
+            [none, trayBox],
             [label("Updates"), updates],
             [none, NSStackView(views: [updateLabel, checkButton, updateNowButton])],
         ])
@@ -281,13 +297,15 @@ extension App {
             p.selectItem(at: p.itemArray.firstIndex { ($0.representedObject as? NSObject)?.isEqual(current) == true } ?? 0)
         }
         lockBox.state = d.bool(forKey: "locked") ? .on : .off
+        trayBox.state = d.bool(forKey: "trayIcon") ? .on : .off
         filterBox.state = d.bool(forKey: "filter") ? .on : .off
         typingBox.state = d.bool(forKey: "typing") ? .on : .off
         mentionBox.state = d.bool(forKey: "mentionSound") ? .on : .off
+        showMineBox.state = d.bool(forKey: "showMine") ? .on : .off
         pingsBox.state = d.bool(forKey: "pings") ? .on : .off
         receiveBox.state = d.bool(forKey: "receive") ? .on : .off
         scaleSlider.doubleValue = Double(uiScale)
-        scaleValue.stringValue = "\(Int((uiScale * 100).rounded()))%"
+        scaleValue.stringValue = "\(Int((uiScale * 100).rounded()))"
         updateBox.state = d.bool(forKey: "autoUpdate") ? .on : .off
         setUpdateState(updateState)
         popups[6].isEnabled = updateBox.state == .on
@@ -400,6 +418,8 @@ extension App {
 
     @objc func mentionChanged() { d.set(mentionBox.state == .on, forKey: "mentionSound") }
 
+    @objc func showMineChanged() { d.set(showMineBox.state == .on, forKey: "showMine") }
+
     @objc func typingChanged() {
         d.set(typingBox.state == .on, forKey: "typing")
         typers = [:]
@@ -417,6 +437,11 @@ extension App {
         refreshSettings()
         nameNote.stringValue = result
         if first, name != nil { askLoginItem() }  // setup: once the username is picked
+    }
+
+    @objc func trayChanged() {
+        d.set(trayBox.state == .on, forKey: "trayIcon")
+        status.isVisible = trayBox.state == .on
     }
 
     @objc func loginChanged() { setLoginItem(loginBox.state == .on) }
@@ -500,9 +525,22 @@ extension App {
     }
 
     /// Settings > Chat > Size: new messages, the chat bar and the guide at the new size; messages already shown stay as they are.
-    @objc func scaleChanged() {
-        d.set((scaleSlider.doubleValue * 10).rounded() / 10, forKey: "scale")
-        scaleValue.stringValue = "\(Int((uiScale * 100).rounded()))%"
+    @objc func scaleChanged() { setScale((scaleSlider.doubleValue * 10).rounded() / 10) }  // the slider: in tens
+
+    @objc func scaleTyped() {  // any whole percent; outside 70 to 160 it goes to the nearest end
+        guard let pct = Double(scaleValue.stringValue.trimmingCharacters(in: CharacterSet(charactersIn: "% "))) else { return refreshSettings() }
+        setScale(min(max(pct.rounded(), 70), 160) / 100)
+    }
+
+    /// Settings > Chat > Size: the chat bar, the guide, poll windows and every message, including ones already shown.
+    func setScale(_ s: Double) {
+        let old = uiScale
+        d.set(s, forKey: "scale")
+        scaleSlider.doubleValue = s
+        scaleValue.stringValue = "\(Int((uiScale * 100).rounded()))"
+        guard uiScale != old else { return }
+        stack.arrangedSubviews.forEach { rescale($0, by: uiScale / old) }
+        pollWindows.keys.forEach(drawPoll)
         field.font = .systemFont(ofSize: 13 * uiScale)
         for v in [countDot, countLabel] { v.font = .systemFont(ofSize: 12 * uiScale) }
         roomLock.symbolConfiguration = .init(pointSize: 11 * uiScale, weight: .regular)
@@ -510,7 +548,7 @@ extension App {
         stackWidth.constant = barWidth
         fitInput()
         layout()
-        show("messages at \(scaleValue.stringValue)", dim: true)
+        fitFeed()
     }
 
     @objc func toggleReceive() { setReceive(!d.bool(forKey: "receive")) }

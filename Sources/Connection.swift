@@ -7,18 +7,23 @@ extension App {
     func got(_ m: Msg) {
         defer { if menu != nil { updateHints() } }  // an open menu shows who's online now
         let r = m.room ?? "public", tag = r == "public" ? "" : "#\(r) ", from = m.from ?? "?"
-        if blocked.contains(from), ["say", "invite", "request", "ping", "typing"].contains(m.t) { return }
+        if blocked.contains(from), ["say", "dm", "invite", "request", "ping", "typing"].contains(m.t) { return }
         switch m.t {
         case "you":
             me = m.from ?? ""
+            hostVersion = m.text
             attempts = 0
             fails[dialed] = nil
             status.button?.appearsDisabled = false
             server?.advertise(up: viaID, upSince: viaSince, hops: hops)  // Macs out of range can come through here
+            checkHost()
+            if !dmsLoaded { dmsLoaded = true; loadDMs() }  // needs my name: whose copy each one is
         case "rep": server?.absorb(m)  // this Mac is next in line to host
         case "addrs": if remember(m.addrs ?? []) { probePeers() }  // where the next host can be found
         case "who":
+            let was = Set(roster)
             roster = m.names ?? []
+            friendAlerts(was: was, now: Set(roster))
             busy = m.busy ?? []
             learn(m.keys ?? [:])
             if settings?.isVisible == true { refreshPeople() }
@@ -29,6 +34,14 @@ extension App {
             roomBans[r] = m.names ?? []
             requests[r]?.removeAll { m.keys?[$0] != nil }  // let in already
             learn(m.keys ?? [:])
+        case "prove":  // someone asking whether this Mac owns its key
+            if let k = validKey(m.key), let code = m.proof, code.count <= 64, let p = ownerProof(code, name: me, me: identity, them: k) {
+                line?.send(Msg(t: "proof", text: from, proof: p))
+            }
+        case "proof":  // they own the key: what was kept under their earlier names moves to them
+            if let p = proving.removeValue(forKey: from), m.proof == ownerProof(p.code, name: from, me: identity, them: p.key) {
+                for old in formerNames(of: from, key: p.key, pins: pins, online: onlineNow) { adopt(old, as: from) }
+            }
         case "pic": pics[from] = validPic(m.pic).isEmpty ? nil : m.pic  // checked again: any Mac can host
         case "rooms": openRooms = m.counts ?? [:]; locked = Set(m.names ?? []); roomDescs = m.descs ?? [:]; roomTypes = m.types ?? [:]
         case "askpass":  // a room of mine takes a password and has none: start the command for it
@@ -81,23 +94,28 @@ extension App {
             var text = m.text ?? ""
             if r != "public" {  // private: must open with the sender's trusted key, or it isn't shown
                 guard let ct = m.ct, let wrap = m.wraps?[me], let key = members[r]?[from] ?? known[from], pins[from] == key,
-                      let opened = open(ct: ct, wrap: wrap, room: r, from: from, senderKey: key, with: identity) else { return }
+                      let opened = open(ct: ct, wrap: wrap, room: sealedRoom(r, kind: m.kind, re: m.re), from: from, senderKey: key, with: identity)
+                else { return }
                 text = opened
             }
-            showMessage(m, text: markdown(d.bool(forKey: "filter") ? censor(text) : text))
-            if from != me, hints.isVisible { menu = nil; suggestions = []; hints.orderOut(nil) }  // don't cover it; typing brings the guide back
-            if from != me, myStatus != 1, d.bool(forKey: "mentionSound"), mentions(text, [me] + [nicks[r]?[me]].compactMap { $0 }) {
-                NSSound(named: "Glass")?.play()
-            }
+            gotSay(m, text)
+        case "dm": gotDM(m)
+        case "unsay": gotUnsay(m)
         default: break
         }
     }
 
     /// Remembers keys; warns once when someone's key differs from the one first seen for that name.
     func learn(_ keys: [String: String]) {
+        let online = onlineNow.union(keys.keys)
+        proving = proving.filter { online.contains($0.key) }  // left before answering: asked again when back
         for (n, k) in keys {
-            let plain = splitTag(n).name
-            if plain != n, pins[plain] == k { adopt(plain, as: n) }  // saved before tags: the same key, so the same person
+            let olds = formerNames(of: n, key: k, pins: pins, online: online)  // same key: maybe the same Mac, renamed
+            if n == me { olds.forEach { adopt($0, as: n) } }
+            else if !olds.isEmpty, proving[n] == nil {  // only the real owner can answer; then "proof" moves things over
+                proving[n] = (UUID().uuidString, k)
+                line?.send(Msg(t: "prove", text: n, key: publicKey(identity), proof: proving[n]!.code))
+            }
             known[n] = k
             var p = pins
             if pinned(&p, n, k) { pins = p; changed[n] = nil; continue }
@@ -108,15 +126,37 @@ extension App {
         }
     }
 
-    /// Moves what this Mac kept under someone's plain name (friend, block, nickname, key) to their name#tag.
+    /// The Mac this connection ends at: the host, or the Mac in between (hops > 1). Who it proved it is (see
+    /// Line.peerKey): "" when that's this Mac or someone met before, else why it isn't verified.
+    func hostTrust() -> String {
+        let end = hops > 1 ? "the Mac you connect through" : "the host"
+        guard let k = line?.peerKey else { return "\(end) can't prove who it is (an older Psst)" }
+        if k == publicKey(identity) { return "" }
+        let names = pins.filter { $0.value == k }.keys
+        if let n = names.first(where: onlineNow.contains) ?? names.sorted().first { return "\(end) is \(shown(n))'s Mac, verified" }
+        return "\(end) is a Mac you haven't met. Its key: \(fingerprint(k)); compare with /key on that Mac"
+    }
+
+    /// Once per key: the Mac this connection ends at isn't one met before. Not on a first launch, with no one met yet.
+    func checkHost() {
+        guard let k = line?.peerKey, k != publicKey(identity), !pins.isEmpty, !pins.values.contains(k), warnedHosts.insert(k).inserted else { return }
+        show("⚠️ \(hops > 1 ? "the Mac you connect through" : "the host") is a Mac you haven't met. If you didn't expect that, someone may be in the middle; /uptime shows its key to compare.")
+    }
+
+    /// Moves what this Mac kept under someone's earlier name (friend, block, nickname, key) to their new one.
     func adopt(_ old: String, as new: String) {
         var p = pins
         p[new] = p.removeValue(forKey: old)
         pins = p
-        if friends.contains(old) { friends = friends.map { $0 == old ? new : $0 } }
-        if blocked.contains(old) { blocked = blocked.map { $0 == old ? new : $0 } }
-        if let alias = friendNames[old] { friendNames[old] = nil; friendNames[new] = alias }
+        if friends.contains(old) { show("★ \(listed(old)) is now \(new)", dim: true) }
+        let swap = { (list: [String]) in list.contains(new) ? list.filter { $0 != old } : list.map { $0 == old ? new : $0 } }
+        if friends.contains(old) { friends = swap(friends) }
+        if blocked.contains(old) { blocked = swap(blocked) }
+        if let alias = friendNames[old] { friendNames[old] = nil; friendNames[new] = friendNames[new] ?? alias }
     }
+
+    /// Names online now: the list, plus invisible people in my private rooms.
+    var onlineNow: Set<String> { Set(roster).union(members.values.flatMap(\.keys)) }
 
     func ad(_ r: NWBrowser.Result) -> HostAd? {  // nil: an older Psst, not part of the election
         guard case .bonjour(let t) = r.metadata else { return nil }
@@ -272,6 +312,7 @@ extension App {
     func startHost() {
         server?.stop()
         let s = Server(retention: d.double(forKey: "retention"))
+        s.identity = identity
         s.dial = { [weak self] host, hops in self?.dial(host, hops: hops)?.line }
         s.start(port: port, advertise: true)
         server = s
