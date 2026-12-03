@@ -13,10 +13,9 @@ extension App {
         let w = settings!
         welcomeText.isHidden = !welcome
         welcomeText.stringValue = """
-            Chat with people on this network. Messages fade away and nothing is saved.
-            \(shortcut) opens the chat bar. Type / for commands, :name for emoji, **bold** for markdown.
-            Psst finds other Macs running it and connects on its own, no setup needed.
-            Drag the bubbles to move them; right-click to lock them in place.
+            Chat with people on this network.
+            \(shortcut) opens the chat bar. Type / for commands, : for emoji.
+            Drag messages to move them; right-click to lock them in place.
             """
         if welcome { tabs.selectTabViewItem(withIdentifier: "Profile") }
         w.title = welcome ? "Welcome to Psst" : "Psst Settings"
@@ -26,6 +25,7 @@ extension App {
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
         w.makeFirstResponder(nameField.isEnabled ? nameField : nil)
+        if input.isVisible { showBackdrop(true) }  // over the dim, if it's the whole screen
     }
 
     func buildSettings() -> NSWindow {
@@ -59,6 +59,33 @@ extension App {
         updateBox.action = #selector(updateBoxChanged)
         filterBox.target = self
         filterBox.action = #selector(filterChanged)
+        opaqueBox.target = self
+        opaqueBox.action = #selector(lookChanged)
+        blurSlider.target = self
+        blurSlider.action = #selector(blurChanged)
+        blurSlider.numberOfTickMarks = 21  // 0 to 40, in twos
+        blurSlider.allowsTickMarkValuesOnly = true
+        blurSlider.isContinuous = true
+        blurSlider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        spreadSlider.target = self
+        spreadSlider.action = #selector(spreadChanged)
+        spreadSlider.numberOfTickMarks = 20  // 10 to 200 pt, in tens
+        spreadSlider.allowsTickMarkValuesOnly = true
+        spreadSlider.isContinuous = true
+        spreadSlider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        dimSlider.target = self
+        dimSlider.action = #selector(dimChanged)
+        dimSlider.numberOfTickMarks = 9  // 0 to 80%, in tens
+        dimSlider.allowsTickMarkValuesOnly = true
+        dimSlider.isContinuous = true  // the backdrop darkens as it moves, if the chat is open
+        dimSlider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        animSlider.target = self
+        animSlider.action = #selector(animLengthChanged)
+        animSlider.numberOfTickMarks = 11  // 0 (off) to 1 s, in tenths
+        animSlider.allowsTickMarkValuesOnly = true
+        animSlider.isContinuous = true
+        animSlider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        animOff.textColor = .secondaryLabelColor
         scaleSlider.target = self
         scaleSlider.action = #selector(scaleChanged)
         scaleSlider.numberOfTickMarks = 10  // 70% to 160%, in tens
@@ -83,16 +110,19 @@ extension App {
         shortcutButton.action = #selector(recordShortcut)
         shortcutButton.title = shortcut
         popups = [
-            popup("status", [("Online", 0), ("Do not disturb: no pings or sounds", 1), ("Invisible: not in the online list", 2)]),
+            popup("status", [("Online", 0), ("Do not disturb", 1), ("Invisible", 2)]),
             popup("invites", [("Everyone", "everyone"), ("Friends only", "friends"), ("Nobody", "nobody")]),
             popup("cooldown", [("5 seconds", 5.0), ("10 seconds", 10.0), ("30 seconds", 30.0), ("1 minute", 60.0)]),
             popup("retention", [("1 minute", 60.0), ("10 minutes", 600.0), ("1 hour", 3600.0), ("1 day", 86400.0)]),
-            popup("color", [("Auto", "auto")] + nameColors.map { ($0.name.capitalized, $0.name) }),
-            popup("picKind", [("None", "none"), ("Letters from my name", "letters"), ("Choose a picture…", "image")]),
+            popup("color", [("Auto", "auto")] + nameColors.map { ($0.name.capitalized, $0.name) } + [("Custom…", "custom")]),
+            popup("picKind", [("None", "none"), ("Initials", "letters"), ("Choose a picture…", "image")]),
             popup("updateEvery", [("every hour", 3600.0), ("every 6 hours", 21600.0), ("every 12 hours", 43200.0), ("every day", 86400.0), ("every week", 604800.0)]),
             popup("alignMine", [("On the left", "left"), ("On the right", "right")]),
             popup("alignOthers", [("On the left", "left"), ("On the right", "right")]),
             popup("dmTimer", dmTimes.map { ($0.ttl == 0 ? "Never" : $0.label, $0.ttl) }),
+            popup("backdrop", [("Nothing", 0), ("Chat only", 1), ("Whole screen", 2)]),
+            popup("animation", [("Slide in", "slide"), ("Fade", "fade"), ("None", "none")]),
+            popup("theme", [("Dark", "dark"), ("Light", "light"), ("Match macOS", "auto")]),
         ]
         picPreview.widthAnchor.constraint(equalToConstant: 28).isActive = true
         picPreview.heightAnchor.constraint(equalToConstant: 28).isActive = true
@@ -119,21 +149,31 @@ extension App {
         let chat = form([
             [label("Chat shortcut"), shortcutButton],
             [label("Messages fade after"), popups[2]],
-            [label("My messages"), popups[7]],
-            [none, showMineBox],
-            [label("Others' messages"), popups[8]],
-            [label("Size"), NSStackView(views: [scaleSlider, scaleValue, label("%")])],
             [none, receiveBox],
             [none, filterBox],
             [none, typingBox],
             [none, mentionBox],
             [none, lockBox],
         ])
+        let appearance = form([
+            [label("Theme"), popups[12]],
+            [label("My messages"), popups[7]],
+            [none, showMineBox],
+            [label("Others' messages"), popups[8]],
+            [label("Size"), NSStackView(views: [scaleSlider, scaleValue, label("%")])],
+            [none, opaqueBox],
+            [label("Behind the chat"), popups[10]],
+            [label("Blur"), NSStackView(views: [blurSlider, blurValue])],
+            [label("Gradient size"), NSStackView(views: [spreadSlider, spreadValue])],
+            [label("Dim"), NSStackView(views: [dimSlider, dimValue])],
+            [label("Animation"), NSStackView(views: [popups[11], animOff])],
+            [label("Animation length"), NSStackView(views: [animSlider, animValue])],
+        ])
         let privacy = form([
             [label("Status"), popups[0]],
             [none, pingsBox],
             [label("Room invites from"), popups[1]],
-            [label("When hosting, erase history after"), popups[3]],
+            [label("Keep history for"), popups[3]],
             [label("New DMs disappear after"), popups[9]],
             [none, dmTimerNote],
         ])
@@ -143,7 +183,7 @@ extension App {
             [label("Updates"), updates],
             [none, NSStackView(views: [updateLabel, checkButton, updateNowButton])],
         ])
-        let width = [profile, chat, privacy, general].map(\.fittingSize.width).max()!
+        let width = [profile, chat, appearance, privacy, general].map(\.fittingSize.width).max()!
         welcomeText.preferredMaxLayoutWidth = width  // wrap to the settings' width
         box.orientation = .vertical
         box.alignment = .leading
@@ -152,7 +192,7 @@ extension App {
         box.addArrangedSubview(profile)
         buildPeople(width: width)
         buildAbout()
-        let pages: [(String, NSView, Bool)] = [("Profile", box, false), ("Chat", chat, false), ("Privacy", privacy, false),
+        let pages: [(String, NSView, Bool)] = [("Profile", box, false), ("Chat", chat, false), ("Appearance", appearance, false), ("Privacy", privacy, false),
                                                ("People", peopleBox, false), ("General", general, false), ("About", aboutBox, true)]
         for (title, v, centered) in pages {
             let page = NSView(), item = NSTabViewItem(identifier: title)
@@ -174,7 +214,8 @@ extension App {
     /// The window fits the biggest tab, so switching tabs never resizes it.
     func sizeSettings(_ w: NSWindow) {
         let fit = tabs.tabViewItems.compactMap { $0.view?.subviews.first?.fittingSize }
-        let inner = NSSize(width: max(fit.map(\.width).max()!, 420) + 40, height: fit.map(\.height).max()! + 40)  // 420: room for the tabs
+        let bar = tabs.tabViewItems.map { $0.sizeOfLabel(false).width + 20 }.reduce(24, +)  // the tabs, every label whole
+        let inner = NSSize(width: max(fit.map(\.width).max()! + 40, bar), height: fit.map(\.height).max()! + 40)
         tabs.frame = NSRect(x: 0, y: 0, width: 1000, height: 1000)  // to measure the tab bar and border
         tabs.frame = NSRect(x: 12, y: 12, width: inner.width + 1000 - tabs.contentRect.width,
                             height: inner.height + 1000 - tabs.contentRect.height)
@@ -187,7 +228,7 @@ extension App {
         peopleScroll.drawsBackground = false
         peopleScroll.widthAnchor.constraint(equalToConstant: width).isActive = true
         peopleScroll.heightAnchor.constraint(equalToConstant: 220).isActive = true
-        let note = NSTextField(wrappingLabelWithString: "Friends and blocks are kept on this Mac only. You won't see messages or invites from people you block.")
+        let note = NSTextField(wrappingLabelWithString: "You won't see messages or invites from people you block.")
         note.font = .systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
         note.preferredMaxLayoutWidth = width
@@ -288,10 +329,12 @@ extension App {
         nameField.stringValue = name ?? ""
         nameField.isEnabled = name == nil || left == 0
         saveButton.isEnabled = nameField.isEnabled
-        nameNote.stringValue = name == nil ? "Pick the name others will see. After this you can change it once every 2 weeks."
+        nameNote.stringValue = name == nil ? "You can change it once every 2 weeks."
             : left > 0 ? "You can change your name again in \(waitText(left))."
             : "You can change your name now, then not again for 2 weeks."
         if let name { nameNote.stringValue = "Others see you as \(name)#\(myTag). " + nameNote.stringValue }  // the tag never changes
+        let hex = hexColor(d.string(forKey: "color")) != nil ? d.string(forKey: "color") : nil, custom = popups[4].lastItem!
+        (custom.representedObject, custom.title, custom.image) = (hex ?? "custom", hex == nil ? "Custom…" : "Custom", hex.map { swatch(nameColor("", $0)) })
         for p in popups {
             let current = d.object(forKey: p.identifier!.rawValue) as? NSObject
             p.selectItem(at: p.itemArray.firstIndex { ($0.representedObject as? NSObject)?.isEqual(current) == true } ?? 0)
@@ -299,6 +342,19 @@ extension App {
         lockBox.state = d.bool(forKey: "locked") ? .on : .off
         trayBox.state = d.bool(forKey: "trayIcon") ? .on : .off
         filterBox.state = d.bool(forKey: "filter") ? .on : .off
+        opaqueBox.state = d.bool(forKey: "opaque") ? .on : .off
+        animSlider.doubleValue = animLength
+        dimSlider.doubleValue = d.double(forKey: "dimLevel")
+        dimValue.stringValue = "\(Int((d.double(forKey: "dimLevel") * 100).rounded()))%"
+        dimSlider.isEnabled = d.integer(forKey: "backdrop") > 0
+        blurSlider.doubleValue = d.double(forKey: "blurRadius")
+        blurValue.stringValue = d.integer(forKey: "blurRadius") == 0 ? "off" : "\(d.integer(forKey: "blurRadius"))"
+        blurSlider.isEnabled = dimSlider.isEnabled
+        spreadSlider.doubleValue = d.double(forKey: "blurSpread")
+        spreadValue.stringValue = "\(d.integer(forKey: "blurSpread")) pt"
+        spreadSlider.isEnabled = d.integer(forKey: "backdrop") == 1  // around the chat only
+        animValue.stringValue = String(format: "%.1f s", animLength)
+        animOff.isHidden = animLength > 0
         typingBox.state = d.bool(forKey: "typing") ? .on : .off
         mentionBox.state = d.bool(forKey: "mentionSound") ? .on : .off
         showMineBox.state = d.bool(forKey: "showMine") ? .on : .off
@@ -367,8 +423,27 @@ extension App {
         d.set(p.selectedItem?.representedObject, forKey: key)
         if key == "retention" { server?.retention = d.double(forKey: key); server?.purge() }
         if key == "status" { sendProfile() }
+        if key == "color", p.selectedItem === p.lastItem {  // Custom…: the color picker; the color changes once one is picked
+            if hexColor(d.string(forKey: key)) == nil { d.set(old, forKey: key) }
+            let c = NSColorPanel.shared
+            c.showsAlpha = false
+            c.setTarget(nil)  // setting its starting color mustn't count as a pick
+            c.color = nameColor(name ?? "", d.string(forKey: key))
+            c.setTarget(self)
+            c.setAction(#selector(colorPicked(_:)))
+            c.makeKeyAndOrderFront(nil)
+        }
         if key == "color" { refreshSettings() }  // the letters picture takes the name color
         if key == "picKind" { picChanged(old: old) }
+        if key == "backdrop" { showBackdrop(input.isVisible); refreshSettings() }  // Dim works only with one
+        if key == "theme" { applyTheme() }
+    }
+
+    /// Settings > Appearance > Theme, on every overlay window; with Match macOS, again whenever macOS switches.
+    @objc func applyTheme() {
+        for case let w as Panel in NSApp.windows { w.appearance = overlayAppearance }
+        [feed, input, hints].forEach { applyLook($0.contentView!) }
+        showBackdrop(input.isVisible)
     }
 
     var myPic: String {  // what others see beside my messages
@@ -402,6 +477,40 @@ extension App {
     }
 
     @objc func filterChanged() { d.set(filterBox.state == .on, forKey: "filter") }
+
+    @objc func colorPicked(_ c: NSColorPanel) {
+        d.set(hexString(c.color), forKey: "color")
+        refreshSettings()
+    }
+
+    @objc func spreadChanged() {  // how far past the chat the blur and dim reach, fading out
+        d.set(Int(spreadSlider.doubleValue.rounded()), forKey: "blurSpread")
+        spreadValue.stringValue = "\(d.integer(forKey: "blurSpread")) pt"
+        showBackdrop(input.isVisible)
+    }
+
+    @objc func blurChanged() {
+        d.set(Int(blurSlider.doubleValue.rounded()), forKey: "blurRadius")
+        blurValue.stringValue = d.integer(forKey: "blurRadius") == 0 ? "off" : "\(d.integer(forKey: "blurRadius"))"
+        showBackdrop(input.isVisible)
+    }
+
+    @objc func dimChanged() {
+        d.set((dimSlider.doubleValue * 10).rounded() / 10, forKey: "dimLevel")
+        dimValue.stringValue = "\(Int((d.double(forKey: "dimLevel") * 100).rounded()))%"
+        showBackdrop(input.isVisible)
+    }
+
+    @objc func animLengthChanged() {
+        d.set((animSlider.doubleValue * 10).rounded() / 10, forKey: "animationLength")
+        animValue.stringValue = String(format: "%.1f s", animLength)
+        animOff.isHidden = animLength > 0
+    }
+
+    @objc func lookChanged() {
+        d.set(opaqueBox.state == .on, forKey: "opaque")
+        [feed, input, hints].forEach { applyLook($0.contentView!) }
+    }
 
     @objc func pingsChanged() {
         d.set(pingsBox.state == .on, forKey: "pings")
@@ -524,7 +633,7 @@ extension App {
         show(on ? "receiving messages again" : "messages off: you stay online, but nothing new shows. /messages on to resume", dim: true)
     }
 
-    /// Settings > Chat > Size: new messages, the chat bar and the guide at the new size; messages already shown stay as they are.
+    /// Settings > Appearance > Size: new messages, the chat bar and the guide at the new size; messages already shown stay as they are.
     @objc func scaleChanged() { setScale((scaleSlider.doubleValue * 10).rounded() / 10) }  // the slider: in tens
 
     @objc func scaleTyped() {  // any whole percent; outside 70 to 160 it goes to the nearest end
@@ -532,7 +641,7 @@ extension App {
         setScale(min(max(pct.rounded(), 70), 160) / 100)
     }
 
-    /// Settings > Chat > Size: the chat bar, the guide, poll windows and every message, including ones already shown.
+    /// Settings > Appearance > Size: the chat bar, the guide, poll windows and every message, including ones already shown.
     func setScale(_ s: Double) {
         let old = uiScale
         d.set(s, forKey: "scale")

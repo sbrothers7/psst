@@ -3,6 +3,12 @@ import Network
 
 // MARK: - Host: routes messages, owns rooms, invites and history (memory only)
 
+/// /roll and /flip: "🎲 ana rolled 4 (1 to 6)", "🪙 ana flipped heads". `what`: "flip", or how many sides.
+func rollText(_ name: String, _ what: String?) -> String {
+    let top = min(max(Int(what ?? "") ?? 6, 2), 1000)
+    return what == "flip" ? "🪙 \(name) flipped " + (Bool.random() ? "heads" : "tails") : "🎲 \(name) rolled \(Int.random(in: 1...top)) (1 to \(top))"
+}
+
 final class Server {
     struct Client {
         var name = "anon"
@@ -194,7 +200,7 @@ final class Server {
         case "say":
             guard c.rooms.contains(room) else { return }
             var out = Msg(t: "say", room: room, from: c.name, ts: Date().timeIntervalSince1970)
-            out.color = nameColors.contains { $0.name == m.color } ? m.color : nil
+            out.color = nameColors.contains { $0.name == m.color } || hexColor(m.color) != nil ? m.color : nil
             out.nick = c.nicks[room]
             out.kind = ["edit", "react", "poll", "vote", "close"].contains(m.kind ?? "") ? m.kind : nil
             out.re = ["edit", "react", "vote", "close"].contains(out.kind ?? "") ? m.re.map { String($0.prefix(64)) } : nil
@@ -224,10 +230,7 @@ final class Server {
 
         case "roll":  // /roll and /flip: the host picks, so no one can make up a result
             guard c.rooms.contains(room) else { return }
-            let top = min(max(Int(m.text ?? "") ?? 6, 2), 1000)
-            let text = m.text == "flip" ? "🪙 \(c.name) flipped " + (Bool.random() ? "heads" : "tails")
-                : "🎲 \(c.name) rolled \(Int.random(in: 1...top)) (1 to \(top))"
-            send(Msg(t: "note", room: room, text: text), to: room)
+            send(Msg(t: "note", room: room, text: rollText(c.name, m.text)), to: room)
 
         case "dm":  // /dm: sealed for one person and the sender's copy; passed on, never kept
             guard let ct = m.ct, ct.count <= 4096, let wraps = m.wraps, wraps.count <= 2, wraps.values.allSatisfy({ $0.count <= 128 }),
@@ -374,7 +377,7 @@ final class Server {
 
         case "typing":  // passed on, never kept; invisible people don't show up typing in public
             guard c.rooms.contains(room), !(c.hidden && room == "public") else { return }
-            let out = Msg(t: "typing", room: room, from: c.name, nick: c.nicks[room])
+            let out = Msg(t: "typing", room: room, from: c.name, text: m.text == "stop" ? "stop" : nil, nick: c.nicks[room])  // stop: typing a command now
             for (other, o) in clients where other != id && o.rooms.contains(room) { o.send(out) }
 
         case "history":

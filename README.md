@@ -34,7 +34,7 @@ Psst updates itself daily by default. The interval can be changed or updates tur
 - `/messages off` stops new messages while you stay online. `/friend rename` gives a friend a name only you see. Friends, blocks and nicknames follow a username change, once that Mac proves it holds the same key.
 - `/dm ana` talks to ana alone until `/leave`; `/dm ana hi` sends just one message. Right-click a message to reply, react or (for 30 seconds) undo your own. `/roll` and `/flip` work in any room. Press ↑ with nothing typed to edit your last message; after `/`, ↑ and ↓ go through the commands you used.
 - `/poll lunch 10m "Where to eat?" pizza tacos` opens a poll window at the top right for everyone in the room. Click an option to vote; the votes so far show only after you vote. `/poll lunch` shows it again, and `/poll lunch close` ends it early. The results stay up for a minute.
-- Friends get a quiet note when they come online. Messages in rooms you're not looking at add up beside the menu bar icon and in `/join`.
+- Friends get a quiet note when they come online. Messages in rooms you're not looking at add up beside the menu bar icon and in `/join`; unread DMs show in a red dot. Click ≡ in the chat bar to switch rooms and DMs.
 - Drag a message to move the overlay. Right-click to lock its position.
 
 ## Privacy
@@ -51,7 +51,7 @@ Psst updates itself daily by default. The interval can be changed or updates tur
 ## Build
 
 ```sh
-./build.sh                                   # universal Psst.app, macOS 12+
+./build.sh                                   # Psst.app for this Mac to test, macOS 12+ (release.sh builds universal)
 ./Psst.app/Contents/MacOS/Psst --selftest    # host logic, network, markdown, update signing
 ./release.sh 1.5.0                           # signed GitHub release; installed copies update themselves
 ```

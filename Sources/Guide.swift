@@ -5,31 +5,32 @@ import AppKit
 let commands: [(name: String, args: [String], help: String)] = [  // help fits one line of the guide; * = required
     ("/online", ["username"], "see who is online"),
     ("/status", ["0|1|2"], "0 online · 1 do not disturb · 2 invisible"),
-    ("/ping", ["username*"], "flash your name on their screen (once every 5 s)"),
+    ("/ping", ["username*"], "flash your name on their screen"),
     ("/room", ["create|set|member*"], "make a room, change one, or see who's in it · /r, /r c"),
     ("/browse", ["room name"], "browse rooms on the network"),
     ("/join", ["room name", "password"], "switch rooms, or join with an invite or password · /j"),
-    ("/request", ["room name*"], "ask to join a room (once a minute) · /rq"),
+    ("/request", ["room name*"], "ask to join a room · /rq"),
     ("/accept", ["username|all"], "accept room join request · /a"),
     ("/invite", ["username*"], "invite someone to this room · /i"),
-    ("/leave", ["silent"], "leave this room or DM; silent: without telling the room"),
-    ("/nick", ["nickname"], "set your name in this room (blank to clear)"),
-    ("/friend", ["list|add|remove|rename*", "username", "nickname"], "manage friends; rename: a name only you see"),
-    ("/block", ["username"], "block or unblock (blank to list)"),
-    ("/dm", ["username*", "message"], "messages only they can read; just a name: talk to them until /leave"),
-    ("/timer", ["1h|1d|1w|4w|never"], "in a DM: when its messages disappear, for both of you"),
-    ("/reply", ["message*"], "answer the last message here, quoted; or right-click one"),
-    ("/react", ["emoji"], "react to the last message here (👍 if blank); or right-click one"),
-    ("/undo", [], "take back your last message, within 30 s"),
-    ("/poll", ["name", "duration", "question", "options"], "lunch 10m \"Where to eat?\" pizza tacos · [name]: show it · [name] close"),
-    ("/roll", ["sides"], "roll a die (6 sides if blank); the host rolls it"),
-    ("/flip", [], "flip a coin; the host flips it"),
-    ("/messages", ["on|off"], "off (0): stay online, but receive nothing new · /m"),
-    ("/help", ["command"], "the help page, or one command on it"),
+    ("/leave", ["silent"], "leave this room or DM"),
+    ("/nick", ["nickname"], "set your name in this room"),
+    ("/friend", ["list|add|remove|rename*", "username", "nickname"], "manage friends"),
+    ("/block", ["username"], "block or unblock someone"),
+    ("/dm", ["username*", "message"], "message someone privately"),
+    ("/timer", ["1h|1d|1w|4w|never"], "set when DM messages disappear"),
+    ("/reply", ["message*"], "reply to the last message"),
+    ("/react", ["emoji"], "react to the last message"),
+    ("/undo", [], "unsend your last message"),
+    ("/poll", ["name", "duration", "question", "options"], "start, show or close a poll"),
+    ("/roll", ["sides"], "roll a die"),
+    ("/flip", [], "flip a coin"),
+    ("/messages", ["on|off"], "pause or resume incoming messages · /m"),
+    ("/clear", [], "clear this room for you"),
+    ("/help", ["command"], "show help"),
     ("/settings", [], "open settings"),
-    ("/uptime", [], "how long the host has been up, and whether it's verified"),
-    ("/version", [], "your version, and whether an update is waiting"),
-    ("/key", ["username"], "key code to compare in person"),
+    ("/uptime", [], "show how long the chat has been up"),
+    ("/version", [], "show your version"),
+    ("/key", ["username"], "show a code to check someone's identity"),
     ("/trust", ["username*"], "trust someone's new key"),
     ("/quit", [], "quit Psst (⌘Q)"),
 ]
@@ -140,8 +141,8 @@ func roomGuide(_ rest: String, _ c: Ctx) -> (label: String, focus: String, help:
     let createLabel = "/room create [room name]* [type] [desc]", setLabel = "/room [room name] set [name|desc|password|type]* [new]*"
     if w.count == 1 {  // an option, or the room to change
         guard !first.isEmpty, !["create", "set", "member"].contains(where: { $0.hasPrefix(first) }) else {
-            return c.room == "public" ? ("/room [create|member]*", "[create|member]", "make a room, or see who's in #public")
-                : ("/room [create|set|member]*", "[create|set|member]", "make a room, change \(here) (or a room you name first), or manage its members")
+            return c.room == "public" ? ("/room [create|member]*", "[create|member]", "make a room, or see who's here")
+                : ("/room [create|set|member]*", "[create|set|member]", "make, change or manage a room")
         }
         let r = first == "current" ? c.room : clean(first, lower: true)
         return (setLabel, "[room name]", c.joined.contains(r) && r != "public" ? "then set, to change #\(r)" : "a room you're in, or current for \(here)")
@@ -368,11 +369,13 @@ func suggest(_ text: String, _ c: Ctx) -> [Suggestion] {
         }
     }
     if let r = text.range(of: #"(?<!\S)@[\p{L}\p{N}_#-]*$"#, options: .regularExpression) {  // "@an" or "@ana#04": who to mention
-        let q = text[r].dropFirst().lowercased(), mine = [c.me, c.nicks[c.me] ?? c.me]
+        let q = text[r].dropFirst().lowercased(), mine = [c.me, c.nicks[c.me] ?? c.me], here = c.roster + c.members
+        func fits(_ n: String) -> Bool { n.lowercased().hasPrefix(q) || c.aliases[n]?.lowercased().hasPrefix(q) == true }  // a friend by my nickname for them too
+        func exact(_ n: String) -> Int { n.lowercased() == q || c.aliases[n]?.lowercased() == q ? 0 : 1 }
         var seen = Set<String>()
-        let names = (c.roster + c.members + c.nicks.values).filter { !mine.contains($0) && $0.lowercased().hasPrefix(q) && seen.insert($0).inserted }
-        return names.sorted { ($0.lowercased() == q ? 0 : 1, $0.lowercased()) < ($1.lowercased() == q ? 0 : 1, $1.lowercased()) }.prefix(6)  // exact first: Enter sends
-            .map { Suggestion(label: "@" + $0, replace: String(text[..<r.lowerBound]) + "@" + $0) }
+        let names = (here + c.nicks.values).filter { !mine.contains($0) && fits($0) && seen.insert($0).inserted }
+        return names.sorted { (exact($0), $0.lowercased()) < (exact($1), $1.lowercased()) }.prefix(6)  // exact first: Enter sends
+            .map { Suggestion(label: "@" + $0, detail: c.aliases[$0] ?? "", replace: String(text[..<r.lowerBound]) + "@" + $0) }  // the username, which their Psst knows
     }
     guard let r = text.range(of: #"(?<!\S):[a-z0-9_+-]{2,}$"#, options: [.regularExpression, .caseInsensitive]) else { return [] }
     let q = text[r].dropFirst().lowercased()

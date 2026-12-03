@@ -63,9 +63,9 @@ class Tap: NSView {
 final class PollBar: Tap {
     var share = 0.0, mine = false
     override func draw(_ r: NSRect) {
-        NSColor.white.withAlphaComponent(0.07).setFill()
+        NSColor.labelColor.withAlphaComponent(0.07).setFill()
         bounds.fill()
-        (mine ? NSColor.controlAccentColor.withAlphaComponent(0.6) : NSColor.white.withAlphaComponent(0.2)).setFill()
+        (mine ? NSColor.controlAccentColor.withAlphaComponent(0.6) : NSColor.labelColor.withAlphaComponent(0.2)).setFill()
         NSRect(x: 0, y: 0, width: bounds.width * share, height: bounds.height).fill()
     }
 }
@@ -148,7 +148,7 @@ extension App {
         }()
         w.until = p.open(at: Date().timeIntervalSince1970) ? .distantFuture : Date().addingTimeInterval(seconds ?? 60)
         drawPoll(key)
-        w.orderFrontRegardless()
+        w.showHere()
         startPollTimer()
     }
 
@@ -160,7 +160,7 @@ extension App {
     /// "lunch · ana · 4:05 left · 3 votes"
     func pollSub(_ p: Poll, _ key: String, now: Double) -> String {
         let n = votes[key]?.values.filter { p.options.indices.contains($0 - 1) }.count ?? 0
-        return [p.name + (p.room == "public" ? "" : " in #\(p.room)"), shown(p.from),
+        return [p.name + (p.room == "public" ? "" : p.room.hasPrefix("@") ? " in a DM" : " in #\(p.room)"), shown(p.from),
                 p.open(at: now) ? timeLeft(p.ends - now) + " left" : "closed", "\(n) vote" + (n == 1 ? "" : "s")].joined(separator: " · ")
     }
 
@@ -171,7 +171,7 @@ extension App {
         let counts = pollCounts(p, votes[key] ?? [:]), total = counts.reduce(0, +), top = counts.max() ?? 0
         let hidden = open && mine == nil  // no results until I vote, so they don't sway me
         func text(_ t: String, size: CGFloat, weight: NSFont.Weight = .regular, dim: Bool = false) -> NSTextField {
-            let l = NSTextField(wrappingLabelWithString: t)
+            let l = Plain(wrappingLabelWithString: t)
             l.font = .systemFont(ofSize: size * s, weight: weight)
             l.textColor = dim ? .secondaryLabelColor : .labelColor
             l.preferredMaxLayoutWidth = inner
@@ -198,7 +198,7 @@ extension App {
             bar.layer?.cornerRadius = 3
             bar.layer?.masksToBounds = true
             if open { bar.onClick = { [weak self] in self?.vote(key, i + 1) } }
-            let name = NSTextField(labelWithString: o), count = NSTextField(labelWithString: hidden ? "" : "\(counts[i])" + (bar.mine ? " ✓" : ""))
+            let name = Plain(labelWithString: o), count = Plain(labelWithString: hidden ? "" : "\(counts[i])" + (bar.mine ? " ✓" : ""))
             name.font = .systemFont(ofSize: 12 * s, weight: !open && top > 0 && counts[i] == top ? .bold : .regular)  // the winner
             name.lineBreakMode = .byTruncatingTail
             name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

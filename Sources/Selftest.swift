@@ -29,6 +29,8 @@ func selftest() {
     s.handle(1, Msg(t: "say", room: "public", text: "c2", color: "#ff0000; evil"))
     check(last(2)?.text == "c2" && last(2)?.color == nil && inbox[2]!.contains { $0.text == "c1" && $0.color == "teal" },
           "host passes only palette colors")
+    s.handle(1, Msg(t: "say", room: "public", text: "c3", color: "#ff8800"))
+    check(last(2)?.color == "#ff8800", "and custom ones as #rrggbb")
 
     s.add(4, send: { inbox[4, default: []].append($0) }, close: {})
     s.handle(4, Msg(t: "hello", from: "ghost", hidden: true))
@@ -60,6 +62,10 @@ func selftest() {
     inbox = [:]
     s.handle(2, Msg(t: "typing", room: "math"))
     check(typing(1)?.from == "ana2" && typing(1)?.room == "math" && typing(2) == nil && typing(3) == nil, "typing reaches the rest of the room only")
+    s.handle(2, Msg(t: "typing", room: "math", text: "stop"))
+    check(typing(1)?.text == "stop", "a stop (typing a command now) gets passed on")
+    s.handle(2, Msg(t: "typing", room: "math", text: "x"))
+    check(typing(1)?.text == nil, "and nothing else rides along")
     s.handle(4, Msg(t: "typing", room: "public"))
     check(typing(1)?.from == "ana2" && !s.history.contains { $0.t == "typing" }, "invisible people don't show typing in public; typing isn't kept")
     check(typingShown(in: "public", online: 5) && !typingShown(in: "public", online: 6) && typingShown(in: "math", online: 30),
@@ -154,7 +160,7 @@ func selftest() {
           "a star marks required parameters")
     let rc = Ctx(room: "art", joined: ["public", "art", "club"], open: ["art": 1, "club": 2], types: ["club": 2])
     let g = { (t: String) in paramGuide(t, rc).map { "\($0.label) | \($0.focus) | \($0.help)" } ?? "nil" }
-    check(g("/room ") == "/room [create|set|member]* | [create|set|member] | make a room, change #art (or a room you name first), or manage its members"
+    check(g("/room ") == "/room [create|set|member]* | [create|set|member] | make, change or manage a room"
           && suggest("/room ", rc).map(\.replace) == ["/room create ", "/room set ", "/room club set ", "/room member "]
           && suggest("/room cl", rc).map(\.replace) == ["/room club set "] && hint("/room ").map(\.label) == ["create", "member"],
           "/room: an option, or a room to change: \(suggest("/room ", rc).map(\.replace))")
@@ -245,6 +251,9 @@ func selftest() {
     check(suggest("hi @a", at).map(\.replace) == ["hi @al", "hi @ana", "hi @ana2"], "@ completes names")
     check(suggest("hi @ana", at).map(\.label) == ["@ana", "@ana2"] && suggest("@z", at).map(\.label) == ["@Z", "@zoe"],
           "exact name first, so Enter sends; nicknames too")
+    let nat = Ctx(me: "me", roster: ["ana#0412", "nathan2", "me"], aliases: ["ana#0412": "Nathan"])
+    check(suggest("hi @nat", nat).map(\.replace) == ["hi @ana#0412", "hi @nathan2"] && suggest("@nathan", nat).first?.detail == "Nathan",
+          "a friend's nickname suggests their username, which Tab puts in")
     check(suggest("@m", at).isEmpty && suggest("mail x@a", at).isEmpty && suggest("hi @al there", at).isEmpty, "not me, not inside words, only while typing it")
     check(suggest("/friend list ", cx).map { "\($0.label) \($0.dot!)" } == ["bo true", "gone false"], "friend list marks who is offline")
     let acts = online[1].sub ?? []  // al
@@ -273,6 +282,8 @@ func selftest() {
     check(suggest("#cl", cx).map(\.replace) == ["#club "] && suggest("#club", cx).isEmpty && suggest("#club hi", cx).isEmpty, "#room completes")
 
     check(nameColor("ana", "red") == .systemRed && nameColor("ana", nil) == nameColor("ana", "bogus"), "picked color, else from name")
+    check(hexString(hexColor("#ff8800")!) == "#ff8800" && hexColor("#ff880") == nil && hexColor("#+f8800") == nil && hexColor("red") == nil
+          && nameColor("ana", "#101010").brightnessComponent >= 0.6, "custom colors, lightened to read on the overlay")
     check(Set(["ana", "bob", "cy", "dee", "eli"].map { nameColor($0, nil) }).count > 1, "names spread over colors")
     check(hotKeySpec(.option, key: kVK_Space, chars: " ")! == (optionKey, "⌥Space"), "default shortcut")
     check(hotKeySpec([.control, .shift], key: kVK_ANSI_P, chars: "p")! == (controlKey | shiftKey, "⌃⇧P"), "shortcut label order")
@@ -582,11 +593,26 @@ func selftest() {
     check(dmText == "psst", "and only they can read it")
     sx.handle(1, Msg(t: "dm", text: "cy", ct: dmOut.ct, wraps: dmOut.wraps))
     check(sxIn[3]?.contains { $0.t == "dm" } == false && sxIn[1]?.last?.text == "no one online named cy", "not to invisible people")
-    let pl = dmParse(dmPayload("hi\nthere", ttl: 86400, at: 5))
-    check(pl?.ttl == 86400 && pl?.at == 5 && pl?.text == "hi\nthere", "a DM carries its timer, sealed in")
+    let pl = dmParse(dmPayload("hi\nthere", ttl: 86400, at: 5)), pcol = dmParse(dmPayload("hi", ttl: 0, at: 5, color: "#ff8800"))
+    check(pl?.ttl == 86400 && pl?.at == 5 && pl?.text == "hi\nthere" && pl?.color == nil, "a DM carries its timer, sealed in")
+    let old130 = dmPayload("hi", ttl: 0, at: 5, color: "#ff8800").prefix { $0 != "\n" }.split(separator: " ").compactMap { Double($0) }
+    check(pcol?.color == "#ff8800" && pcol?.text == "hi" && old130 == [0, 5], "and the sender's name color, which Psst 1.3.0 skips over")
     check(dmParse("hi") == nil && dmParse("1e300 5\nhi") == nil && dmParse(dmPayload("", ttl: 0, at: 1))?.text == "",
           "a broken or absurd timer is dropped; no text: just the timer")
     check(timerText(0) == "never disappear" && timerText(604800) == "disappear after 1 week", "timer wording")
+    let rx = dmExtraParse(dmExtra("react", re: "1765000000.5 1234", text: "👍")), tx = dmExtraParse(dmExtra("typing"))
+    check(rx?.kind == "react" && rx?.re == "1765000000.5 1234" && rx?.text == "👍" && tx?.kind == "typing"
+          && dmExtraParse(dmPayload("react", ttl: 0, at: 1)) == nil, "a DM reaction names its message; typing carries nothing")
+    check(dmParse(dmExtra("react", re: "1765000000.5 1234", text: "👍")) == nil && dmParse(dmExtra("typing")) == nil,
+          "Psst 1.3.0 drops them instead of showing them as text or a timer")
+    let pollX = dmExtraParse(dmExtra("poll", text: "lunch\n300\nWhere?\npizza\ntacos"))
+    check(pollX?.kind == "poll" && pollX?.text == "lunch\n300\nWhere?\npizza\ntacos" && dmExtraParse(dmExtra("nick", text: "x")) == nil
+          && ["read", "undo", "edit", "vote"].allSatisfy { dmParse(dmExtra($0, re: "5 ana", text: "1")) == nil }, "a DM poll keeps its lines; 1.3.0 drops the new kinds")
+    check(rollText("ana", "flip").hasPrefix("🪙 ana flipped ") && rollText("ana", "20").hasSuffix("(1 to 20)") && rollText("ana", "x").hasSuffix("(1 to 6)")
+          && rollText("ana", "99999").hasSuffix("(1 to 1000)"), "rolls and flips read the same from the host or a DM")
+    let typed = seal(dmExtra("typing"), room: "@dm", from: "ana", to: ["bo": publicKey(B)], with: A)!
+    sx.handle(1, Msg(t: "dm", text: "bo", ct: typed.ct, wraps: typed.wraps))
+    check(sxIn[2]?.last?.ct == typed.ct, "typing in a DM goes to them alone, as a DM")
     let saved = [SavedDM(m: Msg(t: "dm"), me: "bo", key: "", until: 100), SavedDM(m: Msg(t: "dm"), me: "bo", key: "", until: 0),
                  SavedDM(m: Msg(t: "dm"), me: "bo", key: "", until: 300)]
     check(liveDMs(saved, at: 200).map(\.until) == [0, 300], "saved DMs go once their timer runs out; Never keeps them")
@@ -877,5 +903,39 @@ func selftest() {
     check(censor("Scunthorpe class assume Ishita cocktail title cumulative spice niggle retardant") ==
           "Scunthorpe class assume Ishita cocktail title cumulative spice niggle retardant", "innocent words left alone")
     check(censor("hi! 👍🏽 **bold**") == "hi! 👍🏽 **bold**", "clean text unchanged")
+    check([0.0, 0.1, 0.33, 0.5, 0.9, 1].allSatisfy { u in (1..<8).allSatisfy { fadeIn(u, $0, 8) <= fadeIn(u, $0 - 1, 8) } }
+          && (0..<8).allSatisfy { fadeIn(0, $0, 8) == 0 && fadeIn(1, $0, 8) == 1 && fadeIn(Double($0) / 8 + 0.0625, $0, 8) == 0.5 },
+          "chat-only blur: clear at the outer edge, whole at the chat, outer steps fading in first")
+    let feed = App()  // no buildUI: nothing on the network
+    (feed.feed, feed.input, feed.hints, feed.me) = (Panel(.zero), Panel(.zero), Panel(.zero), "me")
+    feed.pics = ["ana": "letters", "bob": "letters"]
+    let groupAt = Date().timeIntervalSince1970
+    let shown = [("ana", 0.0), ("ana", 20), ("bob", 30), ("ana", 40), ("ana", 400)].map { from, dt -> Row in
+        var m = Msg(t: "say", from: from, text: "x")
+        m.ts = groupAt + dt
+        return feed.showMessage(m, text: styled("x"), raw: "x")
+    }
+    check(shown.map { $0.head?.isHidden } == [false, true, false, false, false], "one header over a sender's run of messages")
+    check(feed.latest("public")?.line == "ana: x", "the rooms and DMs panel shows each one's latest message and who sent it")
+    feed.identity = Identity()  // a throwaway: nothing here touches this Mac's own key or saved DMs
+    let ana = Identity()
+    feed.savedDMs = (0..<120).compactMap { i in
+        seal(dmPayload("m\(i)", ttl: 0, at: 0, color: nil), room: "@dm", from: "ana", to: ["me": publicKey(feed.identity)], with: ana).map {
+            SavedDM(m: Msg(t: "dm", from: "ana", text: "me", ts: groupAt - 10000 + Double(i), ct: $0.ct, wraps: $0.wraps), me: "me", key: publicKey(ana), until: 0)
+        }
+    }
+    func dmRows() -> [String] { feed.stack.arrangedSubviews.compactMap { $0 as? Row }.filter { $0.room == "@ana" }.map(\.text) }
+    feed.showDMPage("ana", before: .infinity)
+    let firstPage = dmRows()
+    feed.showDMPage("ana", before: groupAt - 10000 + 70)
+    check(firstPage.count == 50 && firstPage.first == "m70" && dmRows().count == 100 && dmRows().first == "m20",
+          "a DM shows its newest \(dmPage); scrolling up brings the page before: \(firstPage.count) \(firstPage.first ?? "") \(dmRows().count) \(dmRows().first ?? "")")
+    feed.colors["ana"] = "red"  // as her last room message said; not noteColor, which saves it to this Mac's settings
+    feed.showDMPage("ana", before: groupAt - 10000 + 1)  // m0, sealed with no color, as Psst 1.3.0 sends
+    let anaName = (feed.stack.arrangedSubviews.lazy.compactMap { $0 as? Row }.first { $0.text == "m0" }?.head as? NSStackView)?
+        .arrangedSubviews.lazy.compactMap { $0 as? NSTextField }.first?.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+    var sameRed = false
+    NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance { sameRed = anaName?.usingColorSpace(.sRGB) == NSColor.systemRed.usingColorSpace(.sRGB) }
+    check(sameRed && nameColor("ana", nil) != .systemRed && feed.colorOf("bob") == nil, "a DM that doesn't say what color shows the one they picked last")
     print("selftest ok")
 }

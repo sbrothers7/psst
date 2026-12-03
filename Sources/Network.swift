@@ -143,7 +143,7 @@ struct Msg: Codable {
     var keys: [String: String]? = nil // who/members: name -> public key
     var ct: String? = nil             // private-room say: the encrypted message
     var wraps: [String: String]? = nil // private-room say: name -> message key locked for that member
-    var color: String? = nil          // say: the sender's name color, one of nameColors
+    var color: String? = nil          // say: the sender's name color, one of nameColors or "#rrggbb"
     var nick: String? = nil           // say: the sender's nickname in that room
     var nicks: [String: String]? = nil // members: name -> nickname in that room
     var counts: [String: Int]? = nil  // rooms: every open room -> how many are in it

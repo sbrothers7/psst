@@ -6,22 +6,34 @@ extension App {
     @objc func toggleInput() {
         if name == nil { return showSettings(welcome: true) }
         if input.isVisible { return hideInput() }
-        input.orderFrontRegardless()
+        feed.showHere()
+        input.showHere()
         input.makeKey()
         input.makeFirstResponder(field)
+        showBackdrop(true)
         showFeed(true)
         updateHints()
+        markRead()
     }
 
     func hideInput() {  // an open menu stays for next time: Esc or a pick closes it
+        closeSwitcher()
         input.orderOut(nil)
         hints.orderOut(nil)
+        showBackdrop(false)
         showFeed(false)
     }
 
+    /// Clicking away closes the chat bar, but not into Settings (or its color picker) and back: changes show as they're made.
     func windowDidResignKey(_ n: Notification) {
-        if (n.object as? Panel) === input { hideInput() }
-        if (n.object as? NSWindow) === settings { stopRecording() }  // clicked away mid-recording: the old shortcut comes back
+        let w = n.object as? NSWindow
+        if w === settings { stopRecording() }  // clicked away mid-recording: the old shortcut comes back
+        guard w === input || w === settings, input.isVisible else { return }
+        DispatchQueue.main.async { [weak self] in  // by then the new key window is known
+            guard let self, self.input.isVisible else { return }
+            let k = NSApp.keyWindow
+            if k !== self.input, k !== self.settings, !(k is NSColorPanel) { self.hideInput() }
+        }
     }
 
     func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? { (client as? NSTextField) === field ? pairing : nil }
@@ -39,11 +51,13 @@ extension App {
             field.currentEditor()?.selectedRange = NSRange(location: q.cursor, length: 0)
         }
         pick = 0
+        if !field.stringValue.isEmpty { closeSwitcher() }  // typing: back to the chat
         updateHints()
         sendTyping()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        if let done = switcherKey(sel) { return done }  // the rooms and DMs panel is open
         let open = !suggestions.isEmpty, row = open ? suggestions[pick] : nil, text = field.stringValue
         let up = sel == #selector(NSResponder.moveUp(_:)), editable = up && text.isEmpty && !open ? lastEditable() : nil
         switch sel {
@@ -91,7 +105,7 @@ extension App {
 
     /// ↑ with nothing typed: my latest message in this room, if it's a plain one still in the feed.
     func lastEditable() -> Row? {
-        guard let ts = myLast[room], let r = row("\(ts) \(me)"), r.msg?.t == "say", r.msg?.kind == nil else { return nil }
+        guard let ts = myLast[room], let r = row("\(ts) \(me)"), ["say", "dm"].contains(r.msg?.t ?? ""), r.msg?.kind == nil else { return nil }
         return r
     }
 
@@ -108,7 +122,7 @@ extension App {
         editing = nil
         let text = emojify(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         guard let r = row(key), !text.isEmpty, text != r.text else { return }
-        say(text, in: r.msg?.room ?? room, kind: "edit", re: key)
+        say(text, in: r.msg.map(roomOf) ?? room, kind: "edit", re: key)
     }
 
     /// ↑ after / (and ↑ ↓ from there): the commands sent this session, newest first; past the newest, back to /.
@@ -228,23 +242,33 @@ extension App {
         hintScroll.frame = NSRect(x: 0, y: top + gap, width: w, height: list)
         hintList.frame = NSRect(x: 0, y: 0, width: w, height: full)
         hints.setFrame(NSRect(x: input.frame.minX, y: input.frame.maxY + 4, width: barWidth, height: top + gap + list + 10), display: true)
+        placeBackdrop()
         let drawn = "\(typed)\n\(menu.map { $0.source + $0.path.joined() } ?? "")\n\(pick)"
         if drawn != hintsDrawn { hintList.scrollRangeToVisible(picked) } else {  // an update alone keeps where it was scrolled
             hintScroll.contentView.scroll(to: NSPoint(x: 0, y: min(scrollAt.y, max(0, full - list))))
             hintScroll.reflectScrolledClipView(hintScroll.contentView)
         }
         hintsDrawn = drawn
-        hints.orderFrontRegardless()
+        hints.showHere()
     }
 
     func setRoom(_ r: String) {
         if r != room, editing != nil { editing = nil; field.stringValue = "" }  // the message being edited is in the old room
+        let moved = r != room
         room = r
+        if moved, input.isVisible { showFeed(true) }  // its own messages, coming in
         unread[r] = nil
         if replyTo?.room != r { replyTo = nil }
         field.placeholderString = replyTo.map { "replying to " + quoteLine(shown($0.from), $0.text).dropFirst(2) + " · Esc: don't" }
             ?? (r.hasPrefix("@") ? "DM · \(shown(String(r.dropFirst())))" : "#\(r)") + " · / commands · : emoji · **markdown**"
         showState()
+        markRead()
+    }
+
+    /// Into room or DM `r`, remembering the room a DM was opened from, for /leave.
+    func go(to r: String) {
+        if r.hasPrefix("@"), !room.hasPrefix("@") { roomBeforeDM = room }
+        setRoom(r)
     }
 
     func submit(_ raw: String) {
@@ -269,6 +293,14 @@ extension App {
         switch parts[0] {  // these work without a host
         case "/quit": return NSApp.terminate(nil)
         case "/settings": return showSettings(welcome: false)
+        case "/clear":  // this room, on this Mac only; what's gone stays gone when history comes again (see cleared)
+            guard !room.hasPrefix("@") else { return note("/clear only works in rooms") }
+            let gone = stack.arrangedSubviews.compactMap { $0 as? Row }.filter { $0.room == room }
+            var all = d.dictionary(forKey: "cleared") as? [String: Double] ?? [:]
+            all[room] = max(all[room] ?? 0, gone.compactMap { $0.msg?.ts }.max() ?? 0)
+            d.set(all, forKey: "cleared")
+            gone.forEach { stack.removeArrangedSubview($0); $0.removeFromSuperview() }
+            return fitFeed()
         case "/version":
             let u = updateText(latest, state: updateState).text
             return note(u.hasPrefix("Psst") ? u : "Psst \(appVersion) · " + u.lowercased())
@@ -310,11 +342,12 @@ extension App {
             let who = hits[0]
             guard let k = changed.removeValue(forKey: who) else { return note("nothing to trust for \(who)") }
             pins[who] = k
-            return note("trusting \(who)'s new key \(fingerprint(k))")
+            note("trusting \(who)'s new key \(fingerprint(k))")
+            return sendPending()
         default: break
         }
         guard let line, !me.isEmpty else { return note("not connected yet: looking for other Macs running Psst") }
-        if room.hasPrefix("@"), ["/nick", "/invite", "/accept", "/ping", "/roll", "/flip", "/undo"].contains(parts[0])
+        if room.hasPrefix("@"), ["/nick", "/invite", "/accept"].contains(parts[0])
             || parts[0] == "/room" && arg.lowercased().hasPrefix("member") {
             return note("that works in rooms, not DMs. /leave goes back to #\(rooms.contains(roomBeforeDM) ? roomBeforeDM : "public")")
         }
@@ -354,7 +387,9 @@ extension App {
             line.send(Msg(t: "accept", room: requests[room]?.isEmpty == false ? room : lastAsked ?? room, text: arg))
         case "/nick": line.send(Msg(t: "alias", room: room, text: arg))
         case "/invite": line.send(Msg(t: "invite", room: room, text: arg))
-        case "/ping": line.send(Msg(t: "ping", room: room, text: arg))
+        case "/ping":  // in a DM, just /ping: them
+            let dm = room.hasPrefix("@") ? String(room.dropFirst()) : nil
+            line.send(Msg(t: "ping", room: dm == nil ? room : nil, text: arg.isEmpty ? dm ?? "" : arg))
         case "/dm": if let problem = dmCommand(arg) { note(problem) }
         case "/timer":  // in a DM: when its messages disappear, on both Macs
             guard room.hasPrefix("@") else { return note("/timer works in a DM. /dm [username] first") }
@@ -365,21 +400,24 @@ extension App {
             setDMTimer(who, t.ttl, at: Date().timeIntervalSince1970)
             if let problem = sendDM("", to: who) { note(problem) }
         case "/reply":
-            guard !arg.isEmpty else { return note("/reply [message]. Or right-click a message, Reply") }
-            guard let to = replyTo ?? lastHeard[room] else { return note("nothing in #\(room) to reply to yet") }
+            guard !arg.isEmpty else { return note("/reply [message]. Or hover over a message and click Reply") }
+            guard let to = replyTo ?? lastHeard[room] else { return note("nothing in \(room.hasPrefix("@") ? "this DM" : "#" + room) to reply to yet") }
             replyTo = nil
             setRoom(room)
             say(quoteLine(to.from, to.text) + "\n" + emojify(arg), in: to.room)
         case "/react":
             let e = arg.isEmpty ? "👍" : emojify(arg)
             guard isEmoji(e) else { return note("/react [emoji], like /react :heart:") }
-            guard let to = lastHeard[room] else { return note("nothing in #\(room) to react to yet") }
+            guard let to = lastHeard[room] else { return note("nothing in \(room.hasPrefix("@") ? "this DM" : "#" + room) to react to yet") }
             say(e, in: room, kind: "react", re: to.key)
         case "/undo":
             guard let ts = myLast[room], Date().timeIntervalSince1970 - ts <= 30 else { return note("nothing to undo: only your last message, within 30 s") }
-            if !oldHost() { line.send(Msg(t: "unsay", room: room, ts: ts)) }
+            if room.hasPrefix("@") { say("", in: room, kind: "undo", re: "\(ts) \(me)") }
+            else if !oldHost() { line.send(Msg(t: "unsay", room: room, ts: ts)) }
         case "/poll": if let problem = pollCommand(arg) { note(problem) }
-        case "/roll", "/flip": if !oldHost() { line.send(Msg(t: "roll", room: room, text: parts[0] == "/flip" ? "flip" : arg)) }
+        case "/roll", "/flip":  // in a DM this Mac rolls: the host can't see in
+            let what = parts[0] == "/flip" ? "flip" : arg
+            if room.hasPrefix("@") { say(rollText(me, what), in: room) } else if !oldHost() { line.send(Msg(t: "roll", room: room, text: what)) }
         case "/leave" where room.hasPrefix("@"):  // a DM: back to the room I was in
             let back = rooms.contains(roomBeforeDM) ? roomBeforeDM : "public"
             note("left the DM with \(shown(String(room.dropFirst()))). Now in #\(back)")
@@ -395,7 +433,7 @@ extension App {
         case _ where s.hasPrefix("/"): note("no command \(parts[0]). /help lists them all")
         default:
             menu = nil  // a message sent: an open list (/online…) is done
-            let quote = replyTo.map { quoteLine($0.from, $0.text) + "\n" } ?? ""  // right-click, Reply
+            let quote = replyTo.map { quoteLine($0.from, $0.text) + "\n" } ?? ""  // a message's Reply button
             if replyTo != nil { replyTo = nil; setRoom(room) }
             say(quote + emojify(s), in: room)
         }

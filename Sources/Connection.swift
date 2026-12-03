@@ -22,10 +22,11 @@ extension App {
         case "addrs": if remember(m.addrs ?? []) { probePeers() }  // where the next host can be found
         case "who":
             let was = Set(roster)
+            busy = m.busy ?? []  // before roster: setting that redraws the chat bar, which shows a DM's do not disturb
             roster = m.names ?? []
             friendAlerts(was: was, now: Set(roster))
-            busy = m.busy ?? []
             learn(m.keys ?? [:])
+            sendPending()  // DMs waiting for someone who's here now
             if settings?.isVisible == true { refreshPeople() }
         case "members":
             members[r] = m.keys ?? [:]
@@ -72,6 +73,7 @@ extension App {
             move(&members); move(&nicks); move(&requests)
             if lastAsked == r { lastAsked = new }
             if prevRoom == r { prevRoom = new }
+            for case let row as Row in stack.arrangedSubviews where row.room == r { row.room = new }
             if room == r { setRoom(new) }
         case "left": rooms.remove(r); members[r] = nil; nicks[r] = nil; requests[r] = nil; if r == room { setRoom("public") }
         case "invite":
@@ -90,7 +92,7 @@ extension App {
             lastSeen = max(lastSeen, m.ts ?? 0)
             if typers.removeValue(forKey: "\(r) \(from)") != nil { showTyping() }
             guard d.bool(forKey: "receive") || from == me else { return }  // /messages off: online, but nothing new shows
-            guard seen.insert("\(m.ts ?? 0) \(from)").inserted else { return }  // replays repeat what's on screen
+            guard seen.insert("\(m.ts ?? 0) \(from)").inserted, !cleared(r, m.ts), !deleted("\(m.ts ?? 0) \(from)") else { return }  // replays repeat what's on screen
             var text = m.text ?? ""
             if r != "public" {  // private: must open with the sender's trusted key, or it isn't shown
                 guard let ct = m.ct, let wrap = m.wraps?[me], let key = members[r]?[from] ?? known[from], pins[from] == key,
@@ -98,6 +100,7 @@ extension App {
                 else { return }
                 text = opened
             }
+            noteColor(from, m.color)  // a room's say always has it: nil there is auto
             gotSay(m, text)
         case "dm": gotDM(m)
         case "unsay": gotUnsay(m)

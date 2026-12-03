@@ -58,8 +58,30 @@ func squareJPEG(_ img: NSImage, px: Int = 96) -> Data? {
     return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.7])
 }
 
+/// "#ff8800": a custom name color (Settings > Profile > Name color > Custom…). nil for anything else.
+func hexColor(_ s: String?) -> NSColor? {
+    guard let s, s.count == 7, s.first == "#", s.dropFirst().allSatisfy(\.isHexDigit), let v = UInt32(s.dropFirst(), radix: 16) else { return nil }
+    return NSColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+}
+
+func hexString(_ c: NSColor) -> String {
+    let s = c.usingColorSpace(.sRGB) ?? .gray
+    return String(format: "#%02x%02x%02x", Int((s.redComponent * 255).rounded()), Int((s.greenComponent * 255).rounded()), Int((s.blueComponent * 255).rounded()))
+}
+
+/// A name color as drawn on the overlay: darkened in the light theme, where the bright ones wash out.
+func readable(_ c: NSColor) -> NSColor {
+    NSColor(name: nil) { a in
+        guard a.bestMatch(from: [.aqua, .darkAqua]) == .aqua, let s = c.usingColorSpace(.sRGB) else { return c }
+        return NSColor(hue: s.hueComponent, saturation: s.saturationComponent, brightness: min(s.brightnessComponent, 0.55), alpha: 1)
+    }
+}
+
 func nameColor(_ name: String, _ pick: String?) -> NSColor {
     if let c = nameColors.first(where: { $0.name == pick }) { return c.color }
+    if let c = hexColor(pick) {  // lightened if need be: names sit on a dark overlay
+        return NSColor(hue: c.hueComponent, saturation: c.saturationComponent, brightness: max(c.brightnessComponent, 0.6), alpha: 1)
+    }
     let h = name.unicodeScalars.reduce(UInt32(0)) { $0 &* 31 &+ $1.value }
     return nameColors[Int(h % UInt32(nameColors.count))].color
 }
@@ -137,7 +159,7 @@ func markdown(_ s: String, size: CGFloat = 12 * uiScale) -> NSAttributedString {
         if !traits.isEmpty { font = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(traits), size: font.pointSize) ?? font }
         var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: run.link == nil ? NSColor.labelColor : NSColor.linkColor]
         if intent.contains(.strikethrough) { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        if intent.contains(.code) { attrs[.backgroundColor] = NSColor.white.withAlphaComponent(0.12) }
+        if intent.contains(.code) { attrs[.backgroundColor] = NSColor.labelColor.withAlphaComponent(0.12) }
         out.append(NSAttributedString(string: String(md[run.range].characters), attributes: attrs))
     }
     return out
